@@ -269,6 +269,13 @@ do -- a process list that does not answer in time is no answer
   ok("and it was given no longer", ms < 2500, ms)
 end
 
+do -- a program a step runs, in the update's own Neovim: its bad end is that step's error
+  local step_errors = {}
+  local strict = M.strict_spawn(function(_, cmd) return cmd ~= "fails" end)
+  local task = { error = function(_, msg) step_errors[#step_errors + 1] = msg end }
+  eq("a program that ends well is no error of its step, and one that does not is, by its name",
+    { strict(task, "works"), strict(task, "fails"), strict(task, { "works-too", "-x" }), step_errors }, { true, false, true, { "a program it ran did not end well: fails" } })
+end
 -- a notice is one line of the screen: cut by cells, and not said where there is no room
 eq("a line that fits is said whole", M.fit("AutoVim: waiting", 40), "AutoVim: waiting")
 eq("one that does not is cut to the cells there are, the last of them saying so", M.fit("AutoVim: waiting for another", 12), "AutoVim: wa…")
@@ -903,7 +910,8 @@ error("the build step of six fails on purpose")
   eq("the lock file says where the checkout is", { (real_lock(config).plug or {}).commit, r.lock_file }, { c013, "written" })
   eq("the lock is free, and no plugin was loaded", { locked(lazy_root), read(loaded_mark), read(sourced_mark) }, { false })
   eq("and it is said, once, as an error", said(),
-    { { "The update failed for: plug (build). Run :Lazy to see what it said.", vim.log.levels.ERROR } })
+    { { "The update failed for: plug (build). It is not tried again at the next start: once what stopped it is put right, run"
+      .. " :Lazy build plug (its files are the new release's already). :Lazy shows what it said.", vim.log.levels.ERROR } })
 
   -- the next release's build step ends well: that one is an update
   write(work .. "/build.lua", ([[
@@ -1107,6 +1115,14 @@ do
   ok("its file stays: a lock is on a file, and a new file would be another lock", there(M.lock_file(lazy_root)))
 
   ok("the lock's file is marked, once a lock on it was seen to work", (uv.fs_stat(M.lock_file(lazy_root)) or {}).size > 0)
+  eq("and any user may read it (0644): a lock on it needs no more, and one user's start must not shut out another's",
+    bit.band((uv.fs_stat(M.lock_file(lazy_root)) or { mode = 0 }).mode, 292), 292)
+  -- a lock file this user may read and not write: another user's start made it (root's, with this home)
+  uv.fs_chmod(M.lock_file(lazy_root), 292)
+  eq("a lock file this user may only read: a look says free, and the lock is taken and let go as on its own",
+    { (M.look(lazy_root)), M.lock(lazy_root), M.lock_fd() ~= nil }, { "free", true, true })
+  M.unlock()
+  uv.fs_chmod(M.lock_file(lazy_root), 420)
   -- a file the system says cannot be locked at all ("operation not supported"): that is no holder
   local real_flock = M._flock
   M._flock = function() return false, EOPNOTSUPP end
@@ -1150,13 +1166,22 @@ do
     local state, why = M.look(lazy_root)
     local n1 = spawns
     local rb = M.before_lazy({ wanted = first, alone = true })
-    ok(name .. ": the look says unknown, with why, and the start is told not to read the plugin folder",
+    ok(name .. ": the look says unknown, with why, and the start is told not to read the plugin folder, and which file the lock's is",
       state == "unknown" and type(why) == "string" and rb.checked == false and type(rb.unresolved) == "string"
-        and rb.unresolved:find("could not be told", 1, true) ~= nil and spawns == n1, { state, why, rb })
+        and rb.unresolved:find("could not be told", 1, true) ~= nil and rb.lock == M.lock_file(lazy_root) and spawns == n1, { state, why, rb })
   end
   local flock_as_it_is, can_lock_as_it_is, look_as_it_is = M._flock, M.can_lock, M.look
   M._flock = function() return false, EIO end -- an error that says nothing about a holder
   cannot_tell("flock fails with an error that says nothing")
+  -- the user's own word for an "unknown" that never passes: read on all the same
+  vim.env.AUTOVIM_READ_ON_UNKNOWN_LOCK = "1"
+  local _, read_on, no_why, what_was_not_known = M.wait_unlocked(lazy_root)
+  local with_word = M.before_lazy({ wanted = first, alone = false })
+  vim.env.AUTOVIM_READ_ON_UNKNOWN_LOCK = nil
+  ok("with AUTOVIM_READ_ON_UNKNOWN_LOCK=1 a look that cannot tell lets the start read, and the report says what was not known",
+    read_on == true and no_why == nil and type(what_was_not_known) == "string" and with_word.unresolved == nil
+      and type(with_word.read_on_unknown) == "string" and with_word.read_on_unknown:find("could not be told", 1, true) ~= nil,
+    { read_on, no_why, what_was_not_known, with_word })
   M._flock = function() return false, ENOLCK end -- the system out of room for locks, the lock held all the while
   cannot_tell("flock says ENOLCK of a file that has been locked before")
   M._flock = flock_as_it_is
@@ -1167,6 +1192,24 @@ do
     uv.fs_chmod(M.lock_file(lazy_root), 0)
     cannot_tell("the lock's file cannot be opened")
     uv.fs_chmod(M.lock_file(lazy_root), 384)
+  end
+  do -- a lock that is HELD is waited for, whatever the user's word: the variable is for "unknown" alone
+    local bound_was = M.READER_WAIT_MS
+    M.READER_WAIT_MS = 300
+    vim.env.AUTOVIM_READ_ON_UNKNOWN_LOCK = "1"
+    local _, let_in, held_why = M.wait_unlocked(lazy_root)
+    vim.env.AUTOVIM_READ_ON_UNKNOWN_LOCK = nil
+    M.READER_WAIT_MS = bound_was
+    eq("with that word set, a held lock is still waited for, and a wait that runs out still shows nothing", { let_in, held_why }, { false, "timed out" })
+  end
+  do -- the whole reason, said once the editor is up: it names the lock's file and the way out
+    local file = "/x/lazy.autovim-update.lock"
+    local whole = M.why_no_plugins({ unresolved = "it could not be told whether a plugin update is running (the lock's file could not be opened: " .. file .. " (EACCES))", lock = file })
+    ok("why a start has no plugins, for a look that could not tell: the lock's file, what to do with it, and the variable that reads on",
+      whole:find(file, 1, true) ~= nil and whole:find("remove it", 1, true) ~= nil and whole:find("AUTOVIM_READ_ON_UNKNOWN_LOCK=1", 1, true) ~= nil, whole)
+    ok("for a wait that ran out it says another Neovim's update was running, and for this start's own update, that",
+      M.why_no_plugins({ unresolved = "timed out" }):find("another Neovim's plugin update was still running", 1, true) ~= nil
+        and M.why_no_plugins({ unresolved = "the update could not be stopped" }):find("the update could not be stopped", 1, true) ~= nil)
   end
   M.look = function() error("the look itself failed") end
   local raised = M.before_lazy({ wanted = first, alone = true })
@@ -1706,6 +1749,35 @@ vim.wait(120000, function() return false end, 50)
   ok("it was waited for, and no longer than it ran", ms >= 2500 and ms < 60000, ms)
   said()
   write(work .. "/build.lua", "-- nothing to build\n")
+
+  -- A build step that is a PROGRAM (a shell command, as `make build` is). lazy.nvim says nothing
+  -- of a program that ends badly in a Neovim with no screen; here it is that step's error.
+  local function config_with_build(name, build)
+    local dir = sandbox .. "/" .. name
+    write(dir .. "/lua/plugins/plug.lua", ("return { { %q, url = %q, version = %q, build = %q } }\n"):format("fake/plug", bare, "^0.1.0", build))
+    write(dir .. "/lazy-lock.json", '{\n  "plug": { "branch": "main", "commit": "' .. head() .. '" }\n}\n')
+    return dir
+  end
+  local c0117 = release("v0.1.17")
+  untried()
+  ri = M.run({ wanted = first, alone = true, config_dir = config_with_build("cfg-build-fails", "exit 3") })
+  eq("a real update whose build step is a program that fails and says nothing: the plugin is reported as failed at its build, and not as updated",
+    { ri.updated, ri.failed, ri.unknown, ri.to_build, head() }, { {}, { "plug (build)" }, {}, { "plug" }, c0117 })
+  got = said()
+  ok("it is said as an error that names what to run, since nothing tries it again",
+    #got == 1 and got[1][2] == vim.log.levels.ERROR and got[1][1]:find("not tried again", 1, true) ~= nil and got[1][1]:find(":Lazy build plug", 1, true) ~= nil, got)
+  eq("and the following start finds nothing to do for it", M.run({ wanted = first, alone = true }).pending, {})
+  -- … and one interrupted in such a step
+  local began_sh = sandbox .. "/shell-build-began"
+  release("v0.1.18")
+  interrupt_when(function() return read(began_sh) ~= nil end)
+  signals = {}
+  untried()
+  ri = M.run({ wanted = first, alone = true, config_dir = config_with_build("cfg-build-waits", "echo began > " .. began_sh .. "; sleep 60") })
+  M._wait = real_wait
+  eq("a real update interrupted in a build step that is a program: asked once, it is interrupted, not updated, and one to build by hand",
+    { signals, ri.ended, ri.interrupted, ri.unbuilt, ri.updated }, { { { started, "sigusr1" } }, M.INTERRUPTED, { "plug" }, { "plug" }, {} })
+  said()
 
   -- The release chosen is the one installed. The second Neovim is given its commit, not the pin:
   -- with the pin it chooses again after its own fetch, and where no tag matches by then it takes
