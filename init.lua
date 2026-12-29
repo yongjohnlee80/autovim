@@ -10,6 +10,4 @@ require("config.lazy")
 -- Missing `lua/custom/init.lua` is fine — pcall swallows the require
 -- error. See `docs/custom-example/` for the starter templates the
 -- installer copies into `lua/custom/` on fresh install.
--- (Not in the headless Neovim that installs a plugin update at startup:
--- it loads no plugin, so a custom layer would find none of them.)
-if vim.env.AUTOVIM_STARTUP_UPDATE_CHILD ~= "1" then pcall(require, "custom") end
+pcall(require, "custom")

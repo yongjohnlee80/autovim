@@ -19,13 +19,10 @@ vim.opt.rtp:prepend(lazypath)
 -- nothing (see config.startup_update; AUTOVIM_NO_STARTUP_UPDATE=1 turns it
 -- off). Every start first waits for an update another Neovim is making. It
 -- never stops a start: what it did, or why not, is kept in
--- vim.g.autovim_startup_update. The one Neovim it does stop is the headless
--- one that installs an update, when that one cannot be kept from loading
--- plugins.
+-- vim.g.autovim_startup_update.
 do
   local ok, report = pcall(function() return require("config.startup_update").at_start() end)
   vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
-  if not ok and vim.env.AUTOVIM_STARTUP_UPDATE_CHILD == "1" then os.exit(3) end
 end
 
 -- User-owned plugin overrides (NvChad-style). When the user has
