@@ -308,7 +308,11 @@ end
 local work, bare = sandbox .. "/work/plug", sandbox .. "/remotes/plug.git"
 vim.fn.mkdir(work, "p")
 sh({ "git", "init", "-q", "-b", "main", work })
+-- The plugin says when a file of its own is sourced: that is what loading it does, whatever its
+-- spec says (the update's own Neovim is given a spec with no `config` in it).
+local sourced_mark = sandbox .. "/plug-own-file-was-sourced"
 local function commit(text)
+  write(work .. "/plugin/mark.lua", ('local f = io.open(%q, "a")\nif f then\n  f:write("sourced\\n")\n  f:close()\nend\n'):format(sourced_mark))
   write(work .. "/lua/plug/init.lua", "return " .. vim.inspect(text) .. "\n")
   sh({ "git", "-C", work, "add", "-A" })
   sh({ "git", "-C", work, "commit", "-q", "-m", text })
@@ -366,8 +370,10 @@ do
   ok("the plugin is installed by lazy.nvim", there(installed .. "/.git"))
   eq("at v0.1.0", there(installed .. "/.git") and head(), c010)
   -- the control for [6c] and [9]: an ordinary headless Neovim loads the plugin, and the plugin says so
-  eq("an ordinary headless Neovim loaded the plugin", read(loaded_mark), "loaded\n")
+  eq("an ordinary headless Neovim loaded the plugin: its setup ran, and its own file was sourced",
+    { read(loaded_mark), read(sourced_mark) }, { "loaded\n", "sourced\n" })
   vim.fn.delete(loaded_mark)
+  vim.fn.delete(sourced_mark)
 end
 
 -- Now the remote moves on: a patch release (annotated), a prerelease, a new
@@ -519,7 +525,8 @@ return { { "fake/extra", url = %q, build = ":ExtraBuild", lazy = false } }
   ok("and the lock then named that group as the one that writes",
     type(child_pid) == "number" and (writer_seen or ""):match("^" .. me .. " %d+ " .. child_pid .. "\n$") ~= nil, { child_pid, writer_seen })
   eq("the lock is free afterwards", M.lock_holder(), nil)
-  eq("the Neovim that installed it loaded no plugin", read(loaded_mark), nil)
+  eq("the Neovim that installed it loaded no plugin: no setup ran, and no file of the plugin's own was sourced",
+    { read(loaded_mark), read(sourced_mark) }, {})
   ok("it read no custom spec", not there(custom_mark))
   ok("and installed nothing that was merely missing", not there(lazy_root .. "/extra"))
   local after = vim.json.decode(read(config .. "/lazy-lock.json") or "{}")
@@ -580,6 +587,16 @@ do
   local res = vim.system(cmd, { text = true }):wait(120000)
   eq("a name that is no pinned plugin: the update's Neovim ends with 4 and does nothing", { res.code, head() }, { 4, c011 })
 
+  -- a pinned plugin that is not installed is lazy.nvim's to install at an ordinary start: the
+  -- update's Neovim, asked for it, installs nothing
+  write(config .. "/lua/plugins/ghost.lua", ('return { { "fake/ghost", url = %q, version = "^0.1.0", lazy = true } }\n'):format(bare))
+  eq("a pinned plugin that is not installed is one of AutoVim's own", M.child_specs(config, { "ghost" }),
+    { { "fake/ghost", name = "ghost", url = bare, version = "^0.1.0", lazy = true } })
+  res = vim.system(M.update_command(config, lazy_root, { "ghost" }), { text = true }):wait(120000)
+  ok("and the update's Neovim, asked for it, ends and installs nothing",
+    (res.code == 0 or res.code == 2) and not there(lazy_root .. "/ghost"), { res.code, there(lazy_root .. "/ghost"), read(M.result_file()) })
+  vim.fn.delete(config .. "/lua/plugins/ghost.lua")
+
   -- a failure after the lock is taken: the lock is given back, and the start goes on
   untried()
   M._system = function(c, opts, on_exit)
@@ -601,7 +618,7 @@ do
   ok("the update's Neovim cannot run: the update is reported as not made, with its exit",
     vim.deep_equal({ r.updated, r.kept }, { {}, { "plug" } }) and type(r.error) == "string" and r.error:match("^exit %d+$") ~= nil, r)
   eq("the lock is free, and the plugin where it was", { M.lock_holder() == nil, head() }, { true, c011 })
-  eq("and no plugin was loaded on the way", read(loaded_mark), nil)
+  eq("and no plugin was loaded on the way", { read(loaded_mark), read(sourced_mark) }, {})
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
   notices = {}
@@ -610,7 +627,7 @@ do
   untried()
   r = M.run({ wanted = first, alone = true })
   eq("with nothing in its way, the real update reaches it", { r.updated, head() }, { { "plug v0.1.1 → v0.1.2" }, c012 })
-  eq("and still no plugin was loaded by an update's own Neovim", read(loaded_mark), nil)
+  eq("and still no plugin was loaded by an update's own Neovim", { read(loaded_mark), read(sourced_mark) }, {})
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
   notices = {}
@@ -653,7 +670,7 @@ error("the build step of six fails on purpose")
   eq("the plugin is reported as failed, with the step, and not as updated or kept back",
     { r.updated, r.kept, r.failed, r.error }, { {}, {}, { "plug (build)" } })
   eq("the lock file says where the checkout is", (vim.json.decode(read(config .. "/lazy-lock.json") or "{}").plug or {}).commit, c013)
-  eq("the lock is free, and no plugin was loaded", { M.lock_holder(), read(loaded_mark) }, {})
+  eq("the lock is free, and no plugin was loaded", { M.lock_holder(), read(loaded_mark), read(sourced_mark) }, {})
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
   eq("and it is said, once, as an error", notices,
