@@ -94,6 +94,7 @@ local function read(path)
 end
 local function now_ms() return uv.hrtime() / 1e6 end
 local function gone(pid) return uv.kill(pid, 0) ~= 0 end
+local function there(path) return uv.fs_stat(path) ~= nil end -- one value: fs_stat answers three for a path that is not there
 
 print("\n[0] isolation")
 for _, what in ipairs({ "config", "data", "state", "cache" }) do
@@ -545,18 +546,19 @@ do
   eq("not taken twice", M.lock(), false)
   eq("nothing waits on its own lock", M.wait_unlocked(), 0)
   M.unlock()
-  eq("given back", { M.lock_holder(), uv.fs_stat(M.lock_dir()) }, { nil, nil })
+  eq("given back, and its folder gone", { M.lock_holder() == nil, there(M.lock_dir()) }, { true, false })
   -- a holder that is no longer a process (a pid just ended)
   local p = vim.system({ "true" })
   local dead_pid = p.pid
   p:wait(5000)
   vim.wait(2000, function() return gone(dead_pid) end, 20)
   write(M.lock_dir() .. "/holder", ("%d %d\n"):format(dead_pid, os.time()))
-  eq("a dead holder's lock is nobody's, and is taken away", { M.lock_holder(), uv.fs_stat(M.lock_dir()) }, { nil, nil })
+  ok("the holder written is a process that has ended", gone(dead_pid), dead_pid)
+  eq("a dead holder's lock is nobody's, and is taken away", { M.lock_holder() == nil, there(M.lock_dir()) }, { true, false })
   write(M.lock_dir() .. "/holder", ("%d %d\n"):format(parent, os.time() - 100000))
-  eq("a lock older than an update may run is nobody's", { M.lock_holder(), uv.fs_stat(M.lock_dir()) }, { nil, nil })
+  eq("a lock older than an update may run is nobody's, and is taken away", { M.lock_holder() == nil, there(M.lock_dir()) }, { true, false })
   vim.fn.mkdir(M.lock_dir(), "p")
-  eq("a lock with no holder in it is nobody's", { M.lock_holder(), uv.fs_stat(M.lock_dir()) }, { nil, nil })
+  eq("a lock with no holder in it is nobody's, and is taken away", { M.lock_holder() == nil, there(M.lock_dir()) }, { true, false })
   write(M.lock_dir() .. "/holder", ("%d %d\n"):format(parent, os.time()))
   eq("a live holder's fresh lock is its own, and cannot be taken", { M.lock_holder(), M.lock() }, { parent, false })
   M.unlock()
