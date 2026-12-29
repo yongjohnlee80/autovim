@@ -683,6 +683,20 @@ do
   eq("and the other's lock is left to it", locked(lazy_root), true)
   stop(h)
   eq("and the plugin is where it was", head(), c010)
+  -- the file can be locked (the shared ask is answered), and the exclusive ask then fails with an
+  -- error that names no holder: the reason is that error, and no other Neovim is blamed for it
+  local flock_was = M._flock
+  M._flock = function(fd, op)
+    if bit.band(op, 2) ~= 0 then return false, EIO end -- LOCK_EX
+    return flock_was(fd, op)
+  end
+  local had, why_not = M.lock(lazy_root)
+  r = M.run({ wanted = first, alone = true })
+  M._flock = flock_was
+  ok("a lock that cannot be asked for, with nobody holding it: it is not had, the reason is the error, and no other Neovim's update is named",
+    had == false and type(why_not) == "string" and why_not:find("(error " .. EIO .. ")", 1, true) ~= nil
+      and r.checked == true and r.skipped == why_not and M.lock_fd() == nil, { had, why_not, r })
+  eq("and the lock is free, and the plugin is where it was", { locked(lazy_root), head() }, { false, c010 })
   eq("in none of these was a second Neovim started", spawns, 0)
   ok("nothing was kept of a start that made no update", read(M.state_file()) == nil)
 end
