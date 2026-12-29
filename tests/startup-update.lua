@@ -72,6 +72,21 @@
 --       every other byte kept; a file it does not know how to change, and a
 --       write that does not end well, leave it byte for byte as it was.
 
+-- A cell that raises is a failed cell, not the suite's end. The file runs
+-- itself once more under a guard: when a line of it raises (a cell that goes
+-- on with what an earlier, failed cell left it), that is counted and said
+-- with its line, and the suite still ends with its summary. A run that gets
+-- to its last line ends the process there, so the lines below the guarded
+-- call are reached only after a raise.
+if not _G.AUTOVIM_SUITE then
+  _G.AUTOVIM_SUITE = { pass = 0, fail = 0 }
+  local _, raised = xpcall(dofile, debug.traceback, debug.getinfo(1, "S").source:sub(2))
+  local n = _G.AUTOVIM_SUITE
+  print("  FAIL  the suite itself raised, and the cells after that line did not run  — " .. tostring(raised))
+  print(("\n%d passed, %d failed"):format(n.pass, n.fail + 1))
+  os.exit(1)
+end
+
 -- ── sandbox, asserted BEFORE the first module load ────────────────────────
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 local sandbox = assert(vim.env.AUTOVIM_TEST_SANDBOX, "run through tests/run-startup-update.sh")
@@ -89,13 +104,14 @@ for _, k in ipairs({ "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL" }) do
 end
 
 local uv = vim.uv or vim.loop
-local pass, fail = 0, 0
+
+local count = _G.AUTOVIM_SUITE
 local function ok(name, cond, detail)
   if cond then
-    pass = pass + 1
+    count.pass = count.pass + 1
     print("  PASS  " .. name)
   else
-    fail = fail + 1
+    count.fail = count.fail + 1
     print("  FAIL  " .. name .. (detail ~= nil and ("  — " .. (type(detail) == "string" and detail or vim.inspect(detail))) or ""))
   end
 end
@@ -789,7 +805,7 @@ error("the build step of six fails on purpose")
   eq("the checkout is at the release all the same: the build step runs after it", head(), c013)
   eq("the plugin is reported as failed, with the step, and not as updated, kept back or unknown",
     { r.updated, r.kept, r.failed, r.unknown, r.error }, { {}, {}, { "plug (build)" }, {} })
-  eq("the lock file says where the checkout is", { real_lock(config).plug.commit, r.lock_file }, { c013, "written" })
+  eq("the lock file says where the checkout is", { (real_lock(config).plug or {}).commit, r.lock_file }, { c013, "written" })
   eq("the lock is free, and no plugin was loaded", { M.locked(lazy_root), read(loaded_mark), read(sourced_mark) }, { false })
   eq("and it is said, once, as an error", said(),
     { { "The update failed for: plug (build). Run :Lazy to see what it said.", vim.log.levels.ERROR } })
@@ -827,7 +843,7 @@ do
   ok("the plugin, whose own steps all ended well, is reported as updated, and what was raised as the update's error",
     vim.deep_equal({ r.updated, r.kept, r.failed, r.unknown, head() }, { { "plug v0.1.4 → v0.1.5" }, {}, {}, {}, c015 })
       and type(r.error) == "string" and r.error:match("^lazy%.nvim raised: .*assertion failed") ~= nil, r)
-  eq("the real lock file has its commit", real_lock(config).plug.commit, c015)
+  eq("the real lock file has its commit", (real_lock(config).plug or {}).commit, c015)
   eq("and the lock is free", M.locked(lazy_root), false)
   local got = said()
   ok("both are said: the update, and that it did not end well, with where what it printed is kept",
@@ -1046,7 +1062,7 @@ do
   local grandchild = tonumber(vim.trim(read(child_file) or ""))
   ok("the stand-in had started a process of its own", type(started) == "number" and type(grandchild) == "number", { started, grandchild })
   ok("both are stopped", vim.wait(3000, function() return started and grandchild and gone(started) and gone(grandchild) end, 20))
-  eq("by one signal, to the group of the process this module had just started", signals, { { -started, "sigkill" } })
+  eq("by one signal, to the group of the process this module had just started", signals, { { started and -started, "sigkill" } })
   eq("and with it gone the lock is this process's alone", M.locked(lazy_root), false)
   M.unlock()
 
@@ -1227,5 +1243,5 @@ print("\n[12] at the suite's end")
 ok("no project's own spec file was read by any second Neovim of this suite", not there(local_mark))
 eq("and no process of this suite holds the lock", { M.lock_fd(), M.locked(lazy_root) }, { nil, false })
 
-print(("\n%d passed, %d failed"):format(pass, fail))
-os.exit(fail == 0 and 0 or 1)
+print(("\n%d passed, %d failed"):format(count.pass, count.fail))
+os.exit(count.fail == 0 and 0 or 1)
