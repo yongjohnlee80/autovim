@@ -742,7 +742,8 @@ return { { "fake/plug", version = "^0.2.0" } }
   local at_start
   M._spawn = function(path, opts, on_exit)
     spawns = spawns + 1
-    at_start = { M.lock_fd() ~= nil, opts.detached, opts.stdio[4] == M.lock_fd(), opts.stdio[1] == nil, vim.startswith(sandbox, opts.cwd) or vim.startswith(opts.cwd, sandbox) }
+    at_start = { M.lock_fd() ~= nil, opts.detached, opts.stdio[4] == M.lock_fd(), opts.stdio[1] == nil, vim.startswith(sandbox, opts.cwd) or vim.startswith(opts.cwd, sandbox),
+      type(opts.stdio[5]) == "number" and (uv.fs_fstat(opts.stdio[5]) or {}).type == "fifo" }
     return real_spawn(path, opts, on_exit)
   end
   local r = M.run({ wanted = first, alone = true })
@@ -750,8 +751,8 @@ return { { "fake/plug", version = "^0.2.0" } }
   ok("what was updated, and nothing kept back, failed or unknown",
     vim.deep_equal({ r.updated, r.kept, r.failed, r.unknown, r.error }, { { "plug v0.1.0 → v0.1.1" }, {}, {}, {} }), { r = r, log = read(M.log_file()) })
   eq("the plugin is at v0.1.1's commit, not v0.2.0's", head(), c011)
-  eq("when it was started this process held the lock, and it was started as the head of a process group of its own, the lock in its hand as descriptor 3, with no input, in a folder of the sandbox",
-    at_start, { true, true, true, true, true })
+  eq("when it was started this process held the lock, and it was started as the head of a process group of its own, the lock in its hand as descriptor 3, with no input, in a folder of the sandbox, and one end of a pipe as descriptor 4",
+    at_start, { true, true, true, true, true, true })
   eq("the lock is free afterwards", { M.lock_fd(), locked(lazy_root) }, { nil, false })
   eq("the Neovim that installed it loaded no plugin: no setup ran, and no file of the plugin's own was sourced",
     { read(loaded_mark), read(sourced_mark) }, {})
@@ -833,6 +834,45 @@ do
     uv.fs_close(stranger)
     eq("handed a file that is not the lock's: it ends with 7 and does nothing", { code, M.read_result(), head() }, { 7, nil, c011 })
   end
+  do -- … and with the lock itself in its hand, and no word from the lock's keeper: it begins nothing
+    local note = M.scratch_dir() .. "/left-as-it-was"
+    write(note, "as it was\n")
+    ---The real second Neovim, started with the lock this process holds as its descriptor 3. On its
+    ---descriptor 4: nothing (`pipe` false), or the reading end of a pipe into which `say` is written
+    ---(when there is something to say), and whose other end is then closed unless `keep_open`.
+    ---What became of it ({ its code, its result, the checkout, the note in its scratch folder }), and how long it took.
+    local function begun_with(pipe, say, keep_open, time)
+      ok("this process takes the lock", M.lock(lazy_root))
+      os.remove(M.result_file())
+      local argv, code = M.update_command(config, lazy_root, one, "a-token"), nil
+      if time then argv[11] = tostring(time) end
+      local p = pipe and assert(uv.pipe()) or {}
+      local stdio = { nil, nil, nil, M.lock_fd() }
+      if p.read then stdio[5] = p.read end -- (set apart: a list that ends in nil has no sure length)
+      local t = now_ms()
+      local handle = real_spawn(argv[1], { args = vim.list_slice(argv, 2), stdio = stdio, detached = true }, function(c) code = c end)
+      if p.read then uv.fs_close(p.read) end
+      if say then uv.fs_write(p.write, say, -1) end
+      if p.write and not keep_open then
+        uv.fs_close(p.write)
+        p.write = nil
+      end
+      vim.wait(120000, function() return code ~= nil end, 20)
+      local took = now_ms() - t
+      if p.write then uv.fs_close(p.write) end
+      if handle and not handle:is_closing() then handle:close() end
+      M.unlock()
+      return { code, M.read_result(), head(), read(note) }, took
+    end
+    local nothing = { 7, nil, c011, "as it was\n" }
+    eq("the lock in its hand and no pipe at all: it ends with 7 and has changed nothing, its own scratch folder included", (begun_with(false)), nothing)
+    eq("a pipe that ends with nothing said (no keeper was started, or it ended): 7, and nothing changed", (begun_with(true)), nothing)
+    eq("a pipe on which a keeper says it holds the lock for another group: 7, and nothing changed", (begun_with(true, "kept 1\n")), nothing)
+    eq("a pipe on which something else is said: 7, and nothing changed", (begun_with(true, "go\n")), nothing)
+    local silent, took = begun_with(true, nil, true, 700)
+    eq("a pipe on which nothing is said and which stays open: 7, and nothing changed", silent, nothing)
+    ok("after the time it is given for the word (its own time, where that is the shorter), and no longer", took >= 650 and took < 9000, took)
+  end
 
   -- its starter gone before it began (it is told a pid that is not its parent's)
   untried()
@@ -846,9 +886,9 @@ do
   M.update_command = real_update_command
   eq("its starter gone before it began: it does nothing, and nothing is known of the plugin",
     { r.updated, r.kept, r.failed, r.unknown, r.error, r.ended, head() },
-    { {}, {}, {}, { "plug" }, "it was not handed the lock, or the Neovim that started it was gone", "exit 7", c011 })
+    { {}, {}, {}, { "plug" }, "it did nothing: it was not handed the lock, the lock's keeper did not say that it holds the lock, or the Neovim that started it was gone", "exit 7", c011 })
   eq("that is said as not known, never as an update",
-    said(), { { "It is not known how the update went for: plug (it was not handed the lock, or the Neovim that started it was gone)."
+    said(), { { "It is not known how the update went for: plug (it did nothing: it was not handed the lock, the lock's keeper did not say that it holds the lock, or the Neovim that started it was gone)."
       .. " Run :Lazy to see the plugins; what the update printed is in " .. M.log_file(), vim.log.levels.WARN } })
 
   -- a pinned plugin that is not installed is lazy.nvim's to install at an ordinary start: the
@@ -1158,6 +1198,11 @@ do
   eq("ENOLCK of a lock file that was never locked: free, no update there, and the file is left unmarked",
     { (M.look(never)), usable, type(why_unusable) == "string" and why_unusable:find("no lock here", 1, true) ~= nil, uv.fs_stat(M.lock_file(never)).size },
     { "free", false, true, 0 })
+  -- … and only of a file KNOWN to be empty. One whose size cannot be asked may be a marked one.
+  local real_fstat = M._fstat
+  M._fstat = function() return nil, "EIO" end
+  eq("ENOLCK of a lock file whose size cannot be asked: it cannot be told, since the file may be a marked one", (M.look(never)), "unknown")
+  M._fstat = real_fstat
   local asks = 0
   M._flock = function(fd, op)
     asks = asks + 1
@@ -1167,6 +1212,37 @@ do
   eq("a lock whose asking was interrupted is asked for again", { M.lock(lazy_root), asks >= 3 }, { true, true })
   M.unlock()
   M._flock = real_flock
+  -- a lock file that cannot be seen to carry the mark is not used: nothing is locked that a look
+  -- could take for a file never locked
+  M._fstat = function() return nil, "EIO" end
+  local unmarked = "the lock's file could not be marked (" .. M.lock_file(lazy_root) .. ")"
+  eq("a lock file whose size cannot be asked: the lock cannot be used there, and is not taken",
+    { { M.lock_usable(lazy_root) }, { M.lock(lazy_root) }, M.lock_fd() }, { { false, unmarked }, { false, unmarked } })
+  M._fstat = real_fstat
+  do -- The lock's file replaced while the lock is taken (moved away, and a new one made in its place):
+    -- the lock would be on a file that no other Neovim opens. It is not had.
+    local file, moved = M.lock_file(lazy_root), M.lock_file(lazy_root) .. ".moved-away"
+    local replaced = false
+    M._flock = function(fd, op)
+      local got, errno = real_flock(fd, op)
+      if not replaced and bit.band(op, 1) ~= 0 then -- after the shared ask (LOCK_SH), by which the file is seen to be lockable
+        replaced = true
+        assert(os.rename(file, moved))
+        write(file, "")
+      end
+      return got, errno
+    end
+    local got_it, why_replaced = M.lock(lazy_root)
+    M._flock = real_flock
+    ok("a lock file replaced while the lock is taken: the lock is not had, and it says why",
+      replaced and got_it == false and type(why_replaced) == "string" and why_replaced:find("was replaced", 1, true) ~= nil and M.lock_fd() == nil,
+      { replaced, got_it, why_replaced })
+    eq("the file now at the path is as it was made, with no mark and no lock on it: the mark went to the file that was locked",
+      { uv.fs_stat(file).size, (uv.fs_stat(moved) or { size = 0 }).size > 0, (M.look(lazy_root)) }, { 0, true, "free" })
+    os.remove(moved)
+    eq("the next taking marks the file that is there, and has the lock on it", { M.lock(lazy_root), uv.fs_stat(file).size > 0 }, { true, true })
+    M.unlock()
+  end
 
   -- another process holds it
   h = holder()
@@ -1184,7 +1260,7 @@ do
       state == "unknown" and type(why) == "string" and rb.checked == false and type(rb.unresolved) == "string"
         and rb.unresolved:find("could not be told", 1, true) ~= nil and rb.lock == M.lock_file(lazy_root) and spawns == n1, { state, why, rb })
   end
-  local flock_as_it_is, can_lock_as_it_is, look_as_it_is = M._flock, M.can_lock, M.look
+  local flock_as_it_is, can_lock_as_it_is, look_as_it_is, fstat_as_it_is = M._flock, M.can_lock, M.look, M._fstat
   M._flock = function() return false, EIO end -- an error that says nothing about a holder
   cannot_tell("flock fails with an error that says nothing")
   -- the user's own word for an "unknown" that never passes: read on all the same
@@ -1196,8 +1272,18 @@ do
     read_on == true and no_why == nil and type(what_was_not_known) == "string" and with_word.unresolved == nil
       and type(with_word.read_on_unknown) == "string" and with_word.read_on_unknown:find("could not be told", 1, true) ~= nil,
     { read_on, no_why, what_was_not_known, with_word })
+  do
+    local warned = M.why_read_on(with_word)
+    ok("such a start's report names the lock's file, and what it says once it is up: that it read without knowing, by which variable, and that the folder may have been changing",
+      with_word.lock == M.lock_file(lazy_root) and warned:find("AUTOVIM_READ_ON_UNKNOWN_LOCK=1", 1, true) ~= nil
+        and warned:find("without knowing whether a plugin update is running", 1, true) ~= nil and warned:find("read a folder that was changing", 1, true) ~= nil
+        and warned:find(M.lock_file(lazy_root), 1, true) ~= nil, { with_word.lock, warned })
+  end
   M._flock = function() return false, ENOLCK end -- the system out of room for locks, the lock held all the while
   cannot_tell("flock says ENOLCK of a file that has been locked before")
+  M._fstat = function() return nil, "EIO" end -- … and its size cannot be asked either: that is not "no mark"
+  cannot_tell("flock says ENOLCK of a held, marked file whose size cannot be asked")
+  M._fstat = fstat_as_it_is
   M._flock = flock_as_it_is
   M.can_lock = function() return false end
   cannot_tell("this Neovim has no file lock of its own")
@@ -1219,8 +1305,9 @@ do
   do -- the whole reason, said once the editor is up: it names the lock's file and the way out
     local file = "/x/lazy.autovim-update.lock"
     local whole = M.why_no_plugins({ unresolved = "it could not be told whether a plugin update is running (the lock's file could not be opened: " .. file .. " (EACCES))", lock = file })
-    ok("why a start has no plugins, for a look that could not tell: the lock's file, what to do with it, and the variable that reads on",
-      whole:find(file, 1, true) ~= nil and whole:find("remove it", 1, true) ~= nil and whole:find("AUTOVIM_READ_ON_UNKNOWN_LOCK=1", 1, true) ~= nil, whole)
+    ok("why a start has no plugins, for a look that could not tell: the lock's file, that it is not to be removed, and the variable that reads on, for one start with no other Neovim running",
+      whole:find(file, 1, true) ~= nil and whole:find("Do not remove that file", 1, true) ~= nil and whole:find("or remove it", 1, true) == nil
+        and whole:find("AUTOVIM_READ_ON_UNKNOWN_LOCK=1", 1, true) ~= nil and whole:find("once no Neovim of yours is running at all", 1, true) ~= nil, whole)
     ok("for a wait that ran out it says another Neovim's update was running, and for this start's own update, that",
       M.why_no_plugins({ unresolved = "timed out" }):find("another Neovim's plugin update was still running", 1, true) ~= nil
         and M.why_no_plugins({ unresolved = "the update could not be stopped" }):find("the update could not be stopped", 1, true) ~= nil)
@@ -1402,6 +1489,43 @@ os.exit(0)
   eq("a keeper that is handed no lock ends with 7, at once: it holds nothing", kres.code, 7)
   kres = vim.system({ vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", M.lock_file(lazy_root), "0" }, { text = true }):wait(60000)
   eq("and one told no process group ends with 4", kres.code, 4)
+  do -- its word: handed the lock and a pipe, it says on the pipe that it holds the lock for that group
+    local sleeper, sleeper_pid = uv.spawn("sleep", { args = { "60" }, detached = true }, function() end)
+    ok("this process takes the lock", M.lock(lazy_root))
+    local p = assert(uv.pipe())
+    local kargv, kcode = M.keeper_command(lazy_root, sleeper_pid), nil
+    local kh = real_spawn(kargv[1], { args = vim.list_slice(kargv, 2), stdio = { nil, nil, nil, M.lock_fd(), p.write }, detached = true }, function(c) kcode = c end)
+    uv.fs_close(p.write)
+    M.unlock() -- from here the keeper alone holds the lock
+    local word, over = "", false
+    local rp = uv.new_pipe(false)
+    rp:open(p.read)
+    rp:read_start(function(_, data)
+      if data then word = word .. data else over = true end
+    end)
+    vim.wait(20000, function() return over end, 20)
+    rp:close()
+    eq("a keeper handed the lock and a pipe says there, once, that it holds the lock for that group, closes its end of the pipe, and goes on holding",
+      { word, over, kcode, (M.look(lazy_root)) }, { ("kept %d\n"):format(sleeper_pid), true, nil, "held" })
+    uv.kill(-sleeper_pid, "sigkill")
+    vim.wait(10000, function() return kcode ~= nil end, 20)
+    eq("and when that group is gone it ends, and the lock is free", { kcode, (M.look(lazy_root)) }, { 0, "free" })
+    for _, h in ipairs({ sleeper, kh }) do
+      if h and not h:is_closing() then h:close() end
+    end
+    -- what is open on that descriptor and is no pipe is not written to: a keeper says its word to
+    -- the one it was started to tell, and into no file that happens to be open there
+    local bystander = sandbox .. "/open-where-the-word-goes"
+    local bfd = assert(uv.fs_open(bystander, "w", 420))
+    ok("this process takes the lock", M.lock(lazy_root))
+    kargv, kcode = M.keeper_command(lazy_root, ended_pid()), nil -- a group that is gone already: it ends at once
+    kh = real_spawn(kargv[1], { args = vim.list_slice(kargv, 2), stdio = { nil, nil, nil, M.lock_fd(), bfd }, detached = true }, function(c) kcode = c end)
+    vim.wait(20000, function() return kcode ~= nil end, 20)
+    uv.fs_close(bfd)
+    M.unlock()
+    if kh and not kh:is_closing() then kh:close() end
+    eq("a keeper with a file that is no pipe where its word would go: it keeps and ends as ever, and writes nothing into that file", { kcode, read(bystander) }, { 0, "" })
+  end
   -- which groups are gone: only one the system says is not there
   local my_group = tonumber(sh({ "ps", "-o", "pgid=", "-p", tostring(me) }))
   eq("a group with a member is not gone, and one that is not there is", { M._group_gone(my_group), M._group_gone(ended_pid()) }, { false, true })
@@ -1571,7 +1695,164 @@ do
   if grandchild then real_kill(grandchild, "sigkill") end
   ok("and is let go when that writer is gone", vim.wait(8000, function() return (M.look(lazy_root)) == "free" end, 20), { (M.look(lazy_root)), grandchild })
   said()
+
+  -- A stop that is not seen to work, and then the second Neovim's end after all, told only while
+  -- its last output is taken in: it alone has ended, and a worker of its own writes later. Its end
+  -- is known by then, so its group is looked at, the worker is found, and this start does not read.
+  local late_end = sandbox .. "/written-after-a-late-end"
+  vim.fn.delete(late_end)
+  signals = {}
+  M._kill = function(pid, sig) signals[#signals + 1] = { pid, sig } end -- a signal that does nothing
+  local stop_waited = false
+  M._wait = function(ms, cond, interval)
+    if ms == 5000 and not stop_waited then -- the stop is not seen to work (and is not waited for long)
+      stop_waited = true
+      return real_wait(100, cond, interval)
+    end
+    if ms == 200 and stop_waited then real_kill(started, "sigkill") end -- the leader alone ends, while its last output is taken in
+    return real_wait(ms, cond, interval)
+  end
+  M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS = 400, 200, 300
+  stand_in("(sleep 4; echo late > " .. late_end .. ") 3>&- > /dev/null 2>&1 & sleep 60")
+  untried()
+  r = M.run({ wanted = first, alone = true })
+  M._wait = real_wait
+  M._kill = function(pid, sig)
+    signals[#signals + 1] = { pid, sig }
+    return real_kill(pid, sig)
+  end
+  M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS = limit, grace, group_grace
+  eq("a second Neovim whose end is told only as its last output is taken in, a worker of its own still to write: its group is looked at, and this start is told not to read the plugin folder",
+    { r.unresolved, read(late_end), M.lock_fd() }, { "what the update started is still running" })
+  eq("the lock is held for that worker", (M.look(lazy_root)), "held")
+  real_kill(-started, "sigkill")
+  ok("and is free when the worker is gone", vim.wait(8000, function() return (M.look(lazy_root)) == "free" end, 20), (M.look(lazy_root)))
+  said()
+
+  -- A keeper ended from outside while an update runs: nothing may be written with no keeper, so the
+  -- update is stopped, by this process's own child's pid.
+  do
+    local keeper_pid
+    local spawn_keeper = M._spawn_keeper
+    M._spawn_keeper = function(path, opts, on_exit)
+      local handle, pid = spawn_keeper(path, opts, on_exit)
+      keeper_pid = pid
+      return handle, pid
+    end
+    local long_wait = true
+    M._wait = function(ms, cond, interval)
+      if long_wait then
+        long_wait = false
+        real_wait(1500, function() return false end, 50) -- the keeper holds the lock by now
+        real_kill(keeper_pid, "sigkill")
+      end
+      return real_wait(ms, cond, interval)
+    end
+    local gone_ms = M.KEEPER_GONE_MS
+    M.KEEPER_GONE_MS = 300
+    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = 6000, 500 -- long after the keeper is ended: it is not its time that stops this update
+    signals = {}
+    stand_in("sleep 60")
+    ok("this process takes the lock", M.lock(lazy_root))
+    result, how, left = M.update({ { name = "plug" } }, config, lazy_root)
+    M._wait, M._spawn_keeper, M.KEEPER_GONE_MS = real_wait, spawn_keeper, gone_ms
+    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = limit, grace
+    eq("a keeper ended from outside while the update runs: the update is stopped, by its own pid, and nothing of it is left running",
+      { result, how, left, signals }, { nil, "it was stopped: the lock's keeper ended before it did", nil, { { started and -started, "sigkill" } } })
+    M.unlock()
+    eq("and the lock is free", (M.look(lazy_root)), "free")
+  end
+  -- With no pipe for the keeper's word there is no update, and nothing is started.
+  do
+    local pipe_as_it_is, n_before = M._pipe, spawns
+    M._pipe = function() return nil, "no pipe today" end
+    ok("this process takes the lock", M.lock(lazy_root))
+    local no_pipe, no_pipe_how = M.update({ { name = "plug" } }, config, lazy_root)
+    M.unlock()
+    M._pipe = pipe_as_it_is
+    eq("with no pipe for the keeper's word there is no update, and nothing is started",
+      { no_pipe, no_pipe_how, spawns - n_before }, { nil, "it was not started: no pipe could be made for the keeper's word", 0 })
+  end
   M.update_command = real_update_command
+
+  -- The keeper's word, through the REAL second Neovim: it changes nothing until the lock's keeper
+  -- has said that it holds the lock. A keeper started late, a keeper that was not handed the lock,
+  -- and a starter gone before it started one, each leave an update that never began.
+  do
+    local note = M.scratch_dir() .. "/left-as-it-was"
+    write(note, "as it was\n")
+    local lock_was, head_was = read(config .. "/lazy-lock.json"), head()
+    local function begun() return { head(), read(config .. "/lazy-lock.json") == lock_was, read(note), M.read_result() } end
+    local nothing = { head_was, true, "as it was\n" }
+    local spawn_keeper = M._spawn_keeper
+    -- the keeper started late: this process was held up between the two starts
+    M.UPDATE_TIMEOUT_MS = 800 -- the second Neovim's own time, which is the longest it waits for the word
+    M._spawn_keeper = function(path, opts, on_exit)
+      real_wait(3000, function() return false end, 50)
+      return spawn_keeper(path, opts, on_exit)
+    end
+    signals = {}
+    untried()
+    r = M.run({ wanted = first, alone = true })
+    M._spawn_keeper = spawn_keeper
+    M.UPDATE_TIMEOUT_MS = limit
+    eq("a keeper started late: the second Neovim waited for its word no longer than its own time, ended with 7, and had begun nothing",
+      { r.ended, r.unknown, r.unresolved, signals, begun() }, { "exit 7", { "plug" }, nil, {}, nothing })
+    ok("and that is said of it, with the lock free", type(r.error) == "string" and r.error:find("the lock's keeper did not say that it holds the lock", 1, true) ~= nil
+      and (M.look(lazy_root)) == "free", { r.error, (M.look(lazy_root)) })
+    said()
+    -- a keeper that is started and was not handed the lock (it is told another file): it says nothing and ends
+    M._spawn_keeper = function(path, opts, on_exit)
+      opts.args[#opts.args - 1] = sandbox .. "/not-the-lock"
+      return spawn_keeper(path, opts, on_exit)
+    end
+    signals = {}
+    untried()
+    t0 = now_ms()
+    r = M.run({ wanted = first, alone = true })
+    ms = now_ms() - t0
+    M._spawn_keeper = spawn_keeper
+    eq("a keeper that was not handed the lock: the second Neovim read the end of the pipe, ended with 7, and had begun nothing",
+      { r.ended, r.unknown, r.unresolved, signals, begun() }, { "exit 7", { "plug" }, nil, {}, nothing })
+    ok("at once, and not after the time it would wait for a word; and the lock is free", ms < M.KEEPER_WORD_MS - 1000 and (M.look(lazy_root)) == "free", { ms, (M.look(lazy_root)) })
+    said()
+    -- the starter gone, the second Neovim started and no keeper yet: a REAL starter, which ends
+    -- where it would start the keeper, once the second Neovim has been running for a while
+    local leaver, second_pid, was_running = sandbox .. "/starter-that-leaves.lua", sandbox .. "/second-neovim.pid", sandbox .. "/second-neovim-was-running"
+    write(leaver, [[
+package.path = arg[1] .. "/lua/?.lua;" .. arg[1] .. "/lua/?/init.lua;" .. package.path
+local M = require("config.startup_update")
+local uv = vim.uv or vim.loop
+local spawn, second = M._spawn, nil
+M._spawn = function(path, opts, on_exit)
+  local handle, pid = spawn(path, opts, on_exit)
+  second = pid
+  local f = assert(io.open(arg[5], "w"))
+  f:write(tostring(pid))
+  f:close()
+  return handle, pid
+end
+M._spawn_keeper = function()
+  vim.wait(2000, function() return false end, 50) -- the second Neovim is up, and waits for the word
+  if second and uv.kill(second, 0) == 0 then io.open(arg[6], "w"):close() end
+  os.exit(0)
+end
+assert(M.lock(arg[2]), "the starter could not take the lock")
+M.update({ { name = "plug", commit = arg[4] } }, arg[3], arg[2])
+os.exit(3)
+]])
+    vim.fn.delete(second_pid)
+    vim.fn.delete(was_running)
+    local pending_commit = sh({ "git", "-C", work, "rev-parse", "v0.1.9^{commit}" })
+    t0 = now_ms()
+    local left_alone = vim.system({ vim.v.progpath, "--clean", "--headless", "-l", leaver, root, lazy_root, config, pending_commit, second_pid, was_running }, { text = true }):wait(60000)
+    local orphan = tonumber(vim.trim(read(second_pid) or ""))
+    ok("a starter that ends before it has started a keeper, its second Neovim running by then", left_alone.code == 0 and type(orphan) == "number" and there(was_running),
+      { left_alone.code, left_alone.stderr, orphan, there(was_running) })
+    ok("that second Neovim ends by itself, at the pipe's end and not after the time it would wait for a word",
+      orphan ~= nil and vim.wait(5000, function() return gone(orphan) end, 20) and now_ms() - t0 < M.KEEPER_WORD_MS, { orphan, now_ms() - t0 })
+    eq("and it had begun nothing, and the lock is free", { begun(), (M.look(lazy_root)) }, { nothing, "free" })
+  end
 
   -- the REAL second Neovim stops what it started, itself: a build step that leaves a process running
   write(work .. "/build.lua", ([[
