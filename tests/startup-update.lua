@@ -119,6 +119,12 @@ end
 local function sleeper()
   return vim.system({ "sleep", "60" }, { detach = true }).pid
 end
+---A process group that stays and whose head looks like the update's own Neovim, as a lock's writer
+---does (its command line names the update's script): its head's pid. The shell stays as the head:
+---it has a command left to run after the sleep.
+local function writer_like()
+  return vim.system({ "sh", "-c", "sleep 60; :", "startup_update_child.lua" }, { detach = true }).pid
+end
 
 print("\n[0] isolation")
 for _, what in ipairs({ "config", "data", "state", "cache" }) do
@@ -460,6 +466,14 @@ do
     { looks, r.checked, r.pending, r.skipped }, { 2, true, behind, "another Neovim started meanwhile" })
   eq("the lock was given back", M.lock_holder(), nil)
   eq("and the plugin is where it was", head(), c010)
+  -- this process stood still for longer than a lock lasts, and another took its lock away: seen
+  -- before anything is written, and the release is not marked as tried
+  r = M.run({ wanted = first, alone = function()
+    if M.holds() then vim.fn.delete(M.lock_dir(), "rf") end -- as the other process does, once the lock is old
+    return true
+  end })
+  eq("its lock taken away meanwhile: the update is given up", { r.checked, r.pending, r.skipped, r.updated }, { true, behind, "the lock was lost" })
+  eq("and the plugin is where it was, the release still to be tried", { head(), M.read_state().tried }, { c010, {} })
   -- another Neovim's update is running: its lock is held by a process that is alive
   fake_lock(parent, os.time())
   r = M.run({ wanted = first, alone = true })
@@ -732,15 +746,39 @@ do
   eq("so is one whose writer has ended too", { M.lock_holder() == nil, there(M.lock_dir()) }, { true, false })
   fake_lock(parent, os.time() - 100000)
   eq("a lock older than an update may run is nobody's, and is taken away", { M.lock_holder() == nil, there(M.lock_dir()) }, { true, false })
+  -- what is left of a lock taken away: an empty folder, or one with a line that was being written
   vim.fn.mkdir(M.lock_dir(), "p")
-  eq("a folder with no file in it is no lock (one being taken, or taken away)", M.lock_holder(), nil)
-  eq("and while it is there the lock is not taken: another process is at it", { M.lock(), there(M.lock_dir()) }, { false, true })
-  uv.fs_rmdir(M.lock_dir())
-  fake_lock(parent, os.time())
+  eq("a folder with no file in it is no lock, and a look clears it", { M.lock_holder(), there(M.lock_dir()) }, { nil, false })
+  write(M.lock_dir() .. "/gen.1.2.3.new", "1 2 3\n")
+  eq("nor is one with only a line that was being written", { M.lock_holder(), there(M.lock_dir()) }, { nil, false })
+  -- the taking itself, with no look before it (as when two processes both found it free): one
+  -- rename, which takes the place of a folder left empty and fails on a lock
+  local look = M.lock_holder
+  M.lock_holder = function() return nil end
+  vim.fn.mkdir(M.lock_dir(), "p")
+  eq("the lock is put in the place of a folder left empty", { M.lock(), look() }, { true, me })
+  M.unlock()
+  local theirs = fake_lock(parent, os.time())
+  local their_line = lock_line()
+  eq("and is not put where a lock is: the other's stays as it was", { M.lock(), M.holds(), { lock_line() } }, { false, false, { their_line, theirs } })
+  M.lock_holder = look
+  local left = vim.fn.glob(M.lock_dir() .. ".making.*", false, true)
+  eq("nothing is left of the try", left, {})
   eq("a live holder's fresh lock is its own, and cannot be taken", { M.lock_holder(), M.lock() }, { parent, false })
   M.unlock()
   eq("nor given back by another", M.lock_holder(), parent)
   vim.fn.delete(M.lock_dir(), "rf")
+
+  -- what a process that died while making a lock left beside its place: cleared once it is old
+  local old_try, new_try = M.lock_dir() .. ".making.1.1", M.lock_dir() .. ".making.2.2"
+  write(old_try .. "/gen.1.1.1", "1 1 0\n")
+  write(new_try .. "/gen.2.2.2", "2 2 0\n")
+  uv.fs_utime(old_try, os.time() - 3600, os.time() - 3600)
+  eq("this process holds the lock only while it has it", { M.holds(), M.lock(), M.holds() }, { false, true, true })
+  eq("an old try's folder is cleared at the next taking, a new one left to its maker", { there(old_try), there(new_try) }, { false, true })
+  M.unlock()
+  eq("and not after it gave it back", M.holds(), false)
+  vim.fn.delete(new_try, "rf")
 
   -- two processes that both judged an old lock dead: the second to act must not take away the
   -- fresh lock the first has put in its place since
@@ -752,11 +790,32 @@ do
   vim.fn.delete(M.lock_dir(), "rf")
 
   -- an old lock whose writer still runs: the writer is stopped BEFORE the lock is taken away
-  local hung = sleeper()
+  local hung = writer_like()
+  vim.wait(500, function() return false end, 50) -- its shell has started its sleep
   fake_lock(dead, os.time() - 100000, hung)
   eq("an old lock whose writer still runs: nobody's", M.lock_holder(), nil)
   ok("and its writer was stopped first", gone(hung), hung)
   ok("the lock is gone", not there(M.lock_dir()))
+
+  -- the same, the writer's first process gone and one it started still running: the group's id
+  -- can have been given to no other, so it is the writer's, and is stopped
+  local child_file = sandbox .. "/orphan.pid"
+  local head = vim.system({ "sh", "-c", "sleep 60 & echo $! > " .. child_file .. "; exit 0" }, { detach = true })
+  local group = head.pid
+  head:wait(5000)
+  local orphan = tonumber(vim.trim(read(child_file) or ""))
+  ok("a group whose first process has ended and whose member runs", type(orphan) == "number" and gone(group) and not gone(orphan), { group, orphan })
+  fake_lock(dead, os.time() - 100000, group)
+  eq("an old lock whose writer's first process is gone: nobody's", M.lock_holder(), nil)
+  ok("and what was left of the writer was stopped first", orphan ~= nil and vim.wait(3000, function() return gone(orphan) end, 20), orphan)
+
+  -- an old lock whose writer's id now names ANOTHER group, started since: that one is no writer
+  -- of this lock's, and is left alone
+  local stranger = sleeper()
+  fake_lock(dead, os.time() - 100000, stranger)
+  eq("an old lock whose writer's id is another group's now: nobody's, and taken away", { M.lock_holder(), there(M.lock_dir()) }, { nil, false })
+  ok("and that group was not stopped", not gone(stranger), stranger)
+  uv.kill(-stranger, "sigkill")
 
   -- the Neovim that took the lock has died, and the writer it started still runs: the lock holds
   local writer = sleeper()

@@ -27,6 +27,10 @@
 --      headless Neovim installs it with lazy.nvim's own `:Lazy update`: its
 --      fetch, its checkout and the plugin's build step. Then this Neovim goes
 --      on to load the plugins it finds.
+--   5. Each plugin is judged by itself: updated when its checkout is at the
+--      release and no step of lazy.nvim's ended in an error for it; failed
+--      when one did (a build step, say), and that is said as an error; kept
+--      back otherwise. What the second Neovim printed is kept (log_file).
 --
 -- That second Neovim is a small program of its own (child_main, started with
 -- `--clean -l`): it reads no init.lua, no custom layer and no spec but the
@@ -51,9 +55,15 @@
 --     writes (the headless Neovim, git, a build step). It is held while
 --     either lives: a Neovim that died in the middle leaves the lock to the
 --     writer it started. A lock older than an update may run is taken away
---     only after its writer, if it still runs, has been stopped.
+--     only after its writer, if it still runs, has been stopped; a process
+--     group that merely has the writer's old id is not the writer, and is
+--     left alone.
+--   * The lock is put in its place whole, by one rename, and each taking of
+--     it has a file of its own name: two processes cannot both take it, and
+--     one that judged an old lock dead cannot take away a newer one.
 --   * Whatever goes wrong after the lock is taken, it is given back, and a
---     writer that was started is stopped first.
+--     writer that was started is stopped first. A process that stood still
+--     for longer than a lock lasts, and lost it, writes nothing.
 --
 -- What it costs: one round trip to each plugin's remote at that one start,
 -- about a second in all over SSH. At any other start, one look for the lock.
@@ -149,11 +159,13 @@ end
 ---holding one line: the pid of the Neovim that took it, when (seconds), and
 ---the process group that writes for it (0 until one is started).
 ---
----The folder is made with one mkdir, which only one process can do, and the
----file is put in it afterwards. A lock is taken away by removing THAT file by
----its name and then the folder if it is empty: a process that judged an old
----lock dead cannot take away a newer one, whose file has another name, and
----cannot remove a folder that holds one.
+---A lock is put there whole, by one rename of a folder made beside it with
+---its file already in it (lock): the rename fails when a lock is there (a
+---folder with a file in it) and takes the place of a folder left empty, so
+---only one process can do it and a lock is never seen half made. It is taken
+---away by removing THAT file by its name and then the folder if it is empty:
+---a process that judged an old lock dead cannot take away a newer one, whose
+---file has another name, and cannot remove a folder that holds one.
 function M.lock_dir() return vim.fn.stdpath("state") .. "/autovim/startup-update.lock" end
 
 local mine -- the name of the file of the lock this process holds, if it holds one
@@ -168,9 +180,24 @@ local function stop_group(pgid)
   vim.wait(5000, function() return not group_alive(pgid) end, 20)
 end
 
+---Whether the process group a lock names as its writer is still the one that
+---was started for it, and not another that was given the same id since. A
+---group's id is its first process's pid, and is given to no other process
+---while the group has a member: so a group whose first process is gone is the
+---one that was started, and one whose first process runs is it when that
+---process is the update's own Neovim (it runs startup_update_child.lua).
+---@param pgid integer
+local function is_writer(pgid)
+  if not alive(pgid) then return true end
+  local ok, res = pcall(function()
+    return vim.system({ "ps", "-o", "command=", "-p", tostring(pgid) }, { text = true }):wait(2000)
+  end)
+  return ok and res ~= nil and res.code == 0 and (res.stdout or ""):find("startup_update_child.lua", 1, true) ~= nil
+end
+
 ---What the lock says, or nil when there is none: its file's name, and the
----pid, time and writer of its line. A folder with no file in it is no lock
----(one being taken, or being taken away); it is removed if it stays so.
+---pid, time and writer of its line. A folder with no lock's file in it is no
+---lock (what is left of one taken away): it is cleared.
 ---@return { name: string, pid: integer?, at: integer?, writer: integer?, text: string }?
 local function read_lock()
   local dir = M.lock_dir()
@@ -194,8 +221,10 @@ local function read_lock()
       end
     end
   end
-  local st = uv.fs_stat(dir)
-  if st and os.time() - st.mtime.sec > 5 then uv.fs_rmdir(dir) end -- only an empty folder goes
+  for _, name in ipairs(names) do -- a line that was being written when its lock was taken away
+    if name:match("^gen%.%d+%.%d+%.%d+%.new$") then os.remove(dir .. "/" .. name) end
+  end
+  uv.fs_rmdir(dir) -- only an empty folder goes: a lock put there meanwhile stays
   return nil
 end
 
@@ -214,7 +243,9 @@ end
 ---A lock is held while it is fresh and either of the two lives. One whose
 ---Neovim and writer are both gone is taken away here. So is one older than an
 ---update may run, but only after its writer, if it still runs, has been
----stopped: a reader is let in when nothing is writing, never before.
+---stopped: a reader is let in when nothing is writing, never before. A
+---group that was given the writer's id since (is_writer) is not the writer,
+---which is gone then, and is left alone.
 ---@return integer?
 function M.lock_holder()
   local h = read_lock()
@@ -223,7 +254,7 @@ function M.lock_holder()
   if fresh then
     if alive(h.pid) then return h.pid end
     if group_alive(h.writer) then return h.writer end
-  else
+  elseif group_alive(h.writer) and is_writer(h.writer) then
     stop_group(h.writer)
   end
   M._reclaim(h.name)
@@ -241,18 +272,48 @@ local function write_line(name, pid, at, writer)
 end
 
 ---Take the lock for this process: true when it is this process's now.
+---
+---The lock is made beside its place, whole (a folder of this process's own,
+---its file in it), and put there by one rename. A rename of a folder onto
+---another fails unless that one is empty, so it fails when a lock is there,
+---succeeds for one process only, and no other process ever sees a lock's
+---folder without its file.
 ---@return boolean
 function M.lock()
   if M.lock_holder() then return false end
   local dir = M.lock_dir()
-  vim.fn.mkdir(vim.fn.fnamemodify(dir, ":h"), "p")
-  if not uv.fs_mkdir(dir, 448) then return false end -- 0700; another process has it, or is taking it
-  local name = ("gen.%d.%d.%d"):format(uv.os_getpid(), os.time(), math.floor(uv.hrtime() % 1e9))
-  if not write_line(name, uv.os_getpid(), os.time(), 0) then return false end
-  local h = read_lock()
-  if not h or h.name ~= name then return false end
+  local parent = vim.fn.fnamemodify(dir, ":h")
+  vim.fn.mkdir(parent, "p")
+  local stamp = math.floor(uv.hrtime() % 1e9)
+  local name = ("gen.%d.%d.%d"):format(uv.os_getpid(), os.time(), stamp)
+  local making = ("%s.making.%d.%d"):format(dir, uv.os_getpid(), stamp)
+  -- what a process that died while making one left behind
+  local scan = uv.fs_scandir(parent)
+  while scan do
+    local n = uv.fs_scandir_next(scan)
+    if not n then break end
+    local old = parent .. "/" .. n
+    local st = n:match("^startup%-update%.lock%.making%.%d+%.%d+$") and uv.fs_stat(old)
+    if st and os.time() - st.mtime.sec > 60 then pcall(vim.fn.delete, old, "rf") end
+  end
+  if not uv.fs_mkdir(making, 448) then return false end -- 0700
+  local f = io.open(making .. "/" .. name, "w")
+  local written = f ~= nil and f:write(("%d %d %d\n"):format(uv.os_getpid(), os.time(), 0)) ~= nil
+  if f then f:close() end
+  if not written or not uv.fs_rename(making, dir) then
+    pcall(vim.fn.delete, making, "rf")
+    return false
+  end
   mine = name
   return true
+end
+
+---Whether the lock is this process's still: it is not once it grew older
+---than an update may run and another process took it away.
+---@return boolean
+function M.holds()
+  local h = read_lock()
+  return h ~= nil and mine ~= nil and h.name == mine
 end
 
 ---Say, in a lock this process holds, which process group writes for it.
@@ -801,6 +862,10 @@ function M.run(o)
     deadline = now_ms() + M.CHECK_TIMEOUT_MS
     if not alone() then
       report.skipped = "another Neovim started meanwhile"
+      return
+    end
+    if not M.holds() then -- this process stood still for longer than a lock lasts (a suspended machine)
+      report.skipped = "the lock was lost"
       return
     end
     local parts = {}
