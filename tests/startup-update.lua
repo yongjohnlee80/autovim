@@ -24,7 +24,10 @@
 --       a plugin installed at v0.1.0 by lazy.nvim is at v0.1.1 afterwards
 --       (not v0.2.0, past its pin), the lock file names that commit, and a
 --       second run finds nothing to do. Controls: with another Neovim running,
---       or with no UI, the same call leaves the plugin where it was.
+--       or with no UI, the same call leaves the plugin where it was. And the
+--       headless Neovim that installs the update loads no plugin: the fixture
+--       plugin writes a line whenever it is loaded, and an ordinary headless
+--       Neovim makes it write one.
 --   [7] a release lazy.nvim does not reach is asked for once, said once, and
 --       not asked for again.
 
@@ -36,6 +39,7 @@ assert(vim.startswith(lazy_src, sandbox .. "/"), "lazy.nvim source escaped the s
 vim.opt.runtimepath:prepend(lazy_src)
 vim.opt.runtimepath:prepend(root) -- REQUIRED: ahead of any installed config
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+vim.env.AUTOVIM_TEST_ROOT = root -- the sandbox's own init reads the module under test from here
 for _, k in ipairs({ "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME" }) do
   vim.env[k] = "suite"
 end
@@ -209,8 +213,12 @@ sh({ "git", "-C", work, "remote", "add", "origin", bare })
 
 -- The sandbox's own config: lazy.nvim, and the one plugin, pinned.
 local config, data = vim.fn.stdpath("config"), vim.fn.stdpath("data")
+local loaded_mark = sandbox .. "/plug-was-loaded"
 write(config .. "/init.lua", [[
 vim.opt.rtp:prepend(vim.env.AUTOVIM_LAZY_SOURCE)
+-- as lua/config/lazy.lua does before lazy.nvim's setup; read by its path, so
+-- that the checkout's own plugin specs are not on this config's runtimepath
+dofile(vim.env.AUTOVIM_TEST_ROOT .. "/lua/config/startup_update.lua").quiet_child()
 require("lazy").setup({
   spec = { { import = "plugins" } },
   checker = { enabled = false },
@@ -218,7 +226,16 @@ require("lazy").setup({
   git = { filter = false },
 })
 ]])
-write(config .. "/lua/plugins/plug.lua", ("return { { %q, url = %q, version = %q, lazy = true } }\n"):format("fake/plug", bare, "^0.1.0"))
+write(config .. "/lua/plugins/plug.lua", ([[
+return { {
+  %q, url = %q, version = %q, lazy = false, -- loaded at every start, and saying so
+  config = function()
+    local f = assert(io.open(%q, "a"))
+    f:write("loaded\n")
+    f:close()
+  end,
+} }
+]]):format("fake/plug", bare, "^0.1.0", loaded_mark))
 local installed = data .. "/lazy/plug"
 local function head() return sh({ "git", "-C", installed, "rev-parse", "HEAD" }) end
 
@@ -228,6 +245,9 @@ do
   ok("the headless install ended well", res.code == 0, res)
   ok("the plugin is installed by lazy.nvim", uv.fs_stat(installed .. "/.git") ~= nil)
   eq("at v0.1.0", uv.fs_stat(installed .. "/.git") and head(), c010)
+  -- the control for [6c]: an ordinary headless Neovim loads the plugin, and the plugin says so
+  eq("an ordinary headless Neovim loaded the plugin", read(loaded_mark), "loaded\n")
+  vim.fn.delete(loaded_mark)
 end
 
 -- Now the remote moves on: a patch release (annotated), a prerelease, a new
@@ -317,6 +337,7 @@ do
   eq("what was pending", r.pending, { { name = "plug", from = "v0.1.0", to = "v0.1.1", commit = c011 } })
   eq("what was updated, and nothing kept back", { r.updated, r.kept, r.error }, { { "plug v0.1.0 → v0.1.1" }, {} })
   eq("the plugin is at v0.1.1's commit, not v0.2.0's", head(), c011)
+  eq("the Neovim that installed it loaded no plugin", read(loaded_mark), nil)
   local lock = read(config .. "/lazy-lock.json") or ""
   ok("lazy.nvim's lock file names that commit", lock:find(c011, 1, true) ~= nil, lock)
   eq("what was tried is kept", vim.json.decode(read(M.state_file()) or "{}"), { tried = { plug = c011 } })
@@ -360,6 +381,18 @@ do
   M.write_state(state)
   r = M.run({ wanted = first, alone = true })
   eq("with nothing holding it back, the real update reaches it", { r.updated, head() }, { { "plug v0.1.1 → v0.1.2" }, c012 })
+  eq("and still no plugin was loaded by an update's own Neovim", read(loaded_mark), nil)
+end
+
+-- ── [8] the update's own Neovim leaves out lazy.nvim's startup step ───────
+print("\n[8] the update's own Neovim loads nothing")
+do
+  local Loader = require("lazy.core.loader")
+  local startup = Loader.startup
+  ok("lazy.nvim, at the pinned revision, has the startup step by that name", type(startup) == "function")
+  eq("any other Neovim: nothing is changed", { M.quiet_child({}), Loader.startup == startup }, { false, true })
+  eq("the update's own: the step is left out", { M.quiet_child({ AUTOVIM_STARTUP_UPDATE_CHILD = "1" }), Loader.startup == startup }, { true, false })
+  Loader.startup = startup
 end
 
 print(("\n%d passed, %d failed"):format(pass, fail))

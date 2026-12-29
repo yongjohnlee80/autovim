@@ -22,6 +22,8 @@ vim.opt.rtp:prepend(lazypath)
 do
   local ok, report = pcall(function() return require("config.startup_update").run() end)
   vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
+  -- the headless Neovim that installs an update loads no plugin itself
+  pcall(function() require("config.startup_update").quiet_child() end)
 end
 
 -- User-owned plugin overrides (NvChad-style). When the user has

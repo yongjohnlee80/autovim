@@ -21,6 +21,9 @@
 --      headless Neovim runs `:Lazy update <names>`, which is what `update.sh`
 --      has always run: lazy.nvim's own fetch, checkout, build step and lock
 --      file. Then this Neovim goes on to load the plugins it finds.
+--   5. That headless Neovim loads nothing (quiet_child): no plugin's setup
+--      runs in it, so it claims no crew scope, opens no socket and starts no
+--      server in the seconds before this Neovim does those things itself.
 --
 -- What it costs: one round trip to each plugin's remote at that start,
 -- about a second in all over SSH. Nothing at any other start.
@@ -282,6 +285,22 @@ end
 function M.update_command(names)
   return { vim.v.progpath, "--headless", "+Lazy! update " .. table.concat(names, " "), "+qa" },
     { AUTOVIM_STARTUP_UPDATE_CHILD = "1" }
+end
+
+---In the update's own Neovim, leave out lazy.nvim's startup step, the one that
+---loads every plugin that is not lazy and sources the config's plugin files:
+---specs are still read and `:Lazy` still works, which is all an update needs.
+---Called before lazy.nvim's setup. True when this is that Neovim and the step
+---was found; if lazy.nvim ever names it otherwise, the update's Neovim loads
+---its plugins as any headless one does, which is what update.sh's does.
+---@param env? table<string,string>
+---@return boolean
+function M.quiet_child(env)
+  if (env or vim.env).AUTOVIM_STARTUP_UPDATE_CHILD ~= "1" then return false end
+  local ok, Loader = pcall(require, "lazy.core.loader")
+  if not ok or type(Loader.startup) ~= "function" then return false end
+  Loader.startup = function() end
+  return true
 end
 
 ---Install pending, waiting for it: true when the headless Neovim ended well.
