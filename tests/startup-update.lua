@@ -1284,23 +1284,22 @@ do
   -- … and in a NARROW one, where the whole notice does not fit: it is cut to the cells there are,
   -- and no "Press ENTER" stops the start
   h = holder()
-  local columns = vim.o.columns
-  vim.o.columns = 30
   local narrow_buf = vim.api.nvim_create_buf(false, true)
+  vim.cmd("botright 30vsplit") -- a window 30 cells wide: a terminal is as wide as the window it is in
   vim.api.nvim_set_current_buf(narrow_buf)
   local narrow_job = vim.fn.jobstart({ vim.v.progpath, "+qa" }, { term = true, env = { AUTOVIM_TEST_EARLIER_MESSAGE = "1" } })
+  local narrow_width = vim.api.nvim_win_get_width(0)
   local function narrow() return table.concat(vim.api.nvim_buf_get_lines(narrow_buf, 0, -1, false), "\n") end
   local cut_seen = vim.wait(30000, function() return narrow():find("AutoVim: wai", 1, true) ~= nil end, 100)
   vim.wait(1500, function() return false end, 100)
   ok("in a terminal 30 cells wide the notice is on the screen, cut short, with no \"Press ENTER\"",
-    cut_seen and narrow():find("AutoVim: wai", 1, true) ~= nil and narrow():find("…", 1, true) ~= nil
-      and narrow():find("no plugins", 1, true) == nil and narrow():find("Press ENTER", 1, true) == nil, narrow())
+    narrow_width == 30 and cut_seen and narrow():find("AutoVim: wai", 1, true) ~= nil and narrow():find("…", 1, true) ~= nil
+      and narrow():find("no plugins", 1, true) == nil and narrow():find("Press ENTER", 1, true) == nil, { narrow_width, narrow() })
   stop(h)
   local narrow_ended = vim.fn.jobwait({ narrow_job }, 60000)
   eq("and that Neovim goes on when the lock is let go, and ends well", { narrow_ended[1], read(loaded_mark) }, { 0, "loaded\n" })
-  vim.api.nvim_set_current_buf(back)
+  vim.cmd("close") -- the narrow window
   vim.api.nvim_buf_delete(narrow_buf, { force = true })
-  vim.o.columns = columns
   vim.fn.delete(loaded_mark)
   vim.fn.delete(sourced_mark)
 end

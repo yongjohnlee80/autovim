@@ -1235,9 +1235,22 @@ function M.update(pending, config_dir, lazy_root)
   local printed = { out = {}, err = {} }
   local ended ---@type { code: integer, signal: integer }?
   local handle, pid
+  local left_to_end = false -- this function is over, and the process's handle is closed when the process ends
+  ---Close what this update opened. A process that has not ended keeps its
+  ---handle: closed, nobody would collect the process when it ends, and a
+  ---process not collected still counts as a member of its group, which the
+  ---keeper would then hold the lock for, for as long as this Neovim lives.
   local function close_all()
-    for _, h in ipairs({ out, err, handle }) do
+    for _, h in ipairs({ out, err }) do
       if h and not h:is_closing() then h:close() end
+    end
+    if handle and not handle:is_closing() then
+      if ended ~= nil then
+        handle:close()
+      else
+        left_to_end = true
+        handle:unref()
+      end
     end
   end
   local started, raised = pcall(function()
@@ -1246,7 +1259,10 @@ function M.update(pending, config_dir, lazy_root)
       stdio = { nil, out, err, fd }, -- the lock, as its descriptor 3
       detached = true, -- the head of a process group of its own
       cwd = home,
-    }, function(code, signal) ended = { code = code, signal = signal } end)
+    }, function(code, signal)
+      ended = { code = code, signal = signal }
+      if left_to_end and handle and not handle:is_closing() then handle:close() end
+    end)
   end)
   if not started then
     close_all()
@@ -1273,7 +1289,10 @@ function M.update(pending, config_dir, lazy_root)
       stdio = { nil, nil, nil, fd },
       detached = true, -- a session of its own: it is no member of the group it watches
       cwd = home,
-    }, function() keeper.ended = true end)
+    }, function()
+      keeper.ended = true
+      if keeper.left_to_end and keeper.handle and not keeper.handle:is_closing() then keeper.handle:close() end
+    end)
     if not (okk and khandle) then
       if ended == nil then M._kill(-pid, "sigkill") end
       M._wait(5000, function() return ended ~= nil end, 50)
@@ -1319,7 +1338,14 @@ function M.update(pending, config_dir, lazy_root)
     -- lock is free when this is over
     if not left then M._wait(M.KEEPER_GRACE_MS, function() return keeper.ended end, 20) end
   end
-  if keeper.handle and not keeper.handle:is_closing() then keeper.handle:close() end -- it goes on by itself where it must
+  if keeper.handle and not keeper.handle:is_closing() then
+    if keeper.ended then
+      keeper.handle:close()
+    else -- it goes on by itself, and is collected when it ends
+      keeper.left_to_end = true
+      keeper.handle:unref()
+    end
+  end
   M._wait(200, function() return false end, 50) -- what it printed last
   close_all()
   local result = M.read_result()
