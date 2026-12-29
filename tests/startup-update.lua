@@ -296,6 +296,7 @@ do -- a mention is a mention, however it is written; and a custom file that cann
     write(cfg4 .. "/lua/plugins/" .. name, text)
   end
   write(cfg3 .. "/lua/custom/plugins/brackets.lua", ("io.open(%q, \"a\"):close()\nreturn { { [[own/gamma]], enabled = false } }\n"):format(mark))
+  write(cfg3 .. "/lua/custom/plugins/renamed.lua", ("io.open(%q, \"a\"):close()\nreturn { { [[own/beta.nvim]], enabled = false } }\n"):format(mark))
   write(cfg3 .. "/lua/custom/plugins/level.lua", ("io.open(%q, \"a\"):close()\nreturn { { [==[own/inspecs]==], enabled = false } }\n"):format(mark))
   write(cfg3 .. "/lua/custom/plugins/sub/deep.lua", ("io.open(%q, \"a\"):close()\n-- nested is looked after by hand here\nreturn {}\n"):format(mark))
   write(cfg3 .. "/lua/custom/plugins/near.lua", ("io.open(%q, \"a\"):close()\nreturn { { \"x/luabuilder\" }, { \"x/not-alpha-at-all\" } }\n"):format(mark))
@@ -303,8 +304,8 @@ do -- a mention is a mention, however it is written; and a custom file that cann
   for _, p in ipairs(M.pinned(cfg3)) do
     left[#left + 1] = p.name
   end
-  eq("a plugin named in long brackets, at any level, or only in a comment of a file in a folder below, is left alone; a longer name that holds its name is no mention",
-    left, { "alpha", "beta", "luabuild", "shbuild" })
+  eq("a plugin named in long brackets, at any level, by its repository where it goes by another name, or only in a comment of a file in a folder below, is left alone; a longer name that holds its name is no mention",
+    left, { "alpha", "luabuild", "shbuild" })
   vim.fn.mkdir(cfg4 .. "/lua/custom/plugins/unreadable.lua", "p") -- a folder by a spec file's name: it cannot be read as one
   local none, why = M.pinned(cfg4)
   ok("a custom spec file that cannot be read takes out every plugin, and says which file",
@@ -690,6 +691,15 @@ do
     eq("handed another open file of the lock's: it ends with 7 and does nothing", { code, M.read_result(), head() }, { 7, nil, c011 })
   end
   M.unlock()
+  do -- … and with some other file in its hand, which is no lock at all
+    local stranger = assert(uv.fs_open(sandbox .. "/not-the-lock", "a+", 384))
+    local argv, code = M.update_command(config, lazy_root, { "plug" }), nil
+    local handle = real_spawn(argv[1], { args = vim.list_slice(argv, 2), stdio = { nil, nil, nil, stranger } }, function(c) code = c end)
+    vim.wait(120000, function() return code ~= nil end, 20)
+    if handle and not handle:is_closing() then handle:close() end
+    uv.fs_close(stranger)
+    eq("handed a file that is not the lock's: it ends with 7 and does nothing", { code, M.read_result(), head() }, { 7, nil, c011 })
+  end
 
   -- its starter gone before it began (it is told a pid that is not its parent's)
   untried()
@@ -862,6 +872,15 @@ do
   r = M.run({ wanted = first, alone = true })
   eq("the stand-in's record is there", (M.read_result() or {}).complete, true)
   said()
+  -- a real lock file that could not be written is said, with the reason the second Neovim gave
+  untried()
+  stand_in(leaves({ complete = true, plugins = { plug = { state = "done" } }, lock_file = "error: the new lock file could not be written whole", exit = 0 }))
+  r = M.run({ wanted = first, alone = true })
+  eq("the real lock file not written: said with its reason, beside what became of the plugin",
+    { r.kept, r.lock_file, r.error },
+    { { "plug" }, "error: the new lock file could not be written whole", "lazy-lock.json: error: the new lock file could not be written whole" })
+  local got = said()
+  ok("and it is said once the start is over", #got == 2 and got[2][2] == vim.log.levels.WARN and got[2][1]:find("lazy-lock.json: error: ", 1, true) ~= nil, got)
   untried()
   stand_in("exit 0")
   r = M.run({ wanted = first, alone = true })
@@ -1034,7 +1053,7 @@ do
   signals = {}
   M._kill = function(pid, sig) signals[#signals + 1] = { pid, sig } end -- a signal that does nothing
   stand_in("sleep 60")
-  untried()
+  release("v0.1.9") -- something to update: this cell goes through run
   local r = M.run({ wanted = first, alone = true })
   M._kill = function(pid, sig)
     signals[#signals + 1] = { pid, sig }
@@ -1045,13 +1064,15 @@ do
   eq("the lock is held still, by the one that could not be stopped", { M.lock_fd(), M.locked(lazy_root) }, { nil, true })
   real_kill(-started, "sigkill")
   ok("and is free when that one is gone", vim.wait(5000, function() return not M.locked(lazy_root) end, 20))
+  eq("the plugin is where it was", head(), sh({ "git", "-C", work, "rev-parse", "v0.1.8^{commit}" }))
   said()
   M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = limit, grace
 
   -- an update that ends by itself is sent no signal, whatever it left running
   signals = {}
   vim.fn.delete(child_file)
-  stand_in("sleep 60 > /dev/null 2>&1 & echo $! > " .. child_file .. "; " .. leaves(plug_done) .. "; exit 0")
+  -- (the stand-in's leftover closes descriptor 3: nothing a real second Neovim starts is handed the lock)
+  stand_in("sleep 60 3>&- > /dev/null 2>&1 & echo $! > " .. child_file .. "; " .. leaves(plug_done) .. "; exit 0")
   ok("this process takes the lock", M.lock(lazy_root))
   t0 = now_ms()
   result, how = M.update({ { name = "plug" } }, config, lazy_root)
@@ -1061,10 +1082,14 @@ do
   eq("an update that ends well is read, and no signal is sent after its end: its pid may name anything by then",
     { type(result) == "table" and result.complete, how, signals }, { true, "exit 0", {} })
   ok("it was not waited for longer than it ran", ms < 15000, ms)
-  if grandchild then real_kill(grandchild, "sigkill") end -- the stand-in's own leftover: a real second Neovim stops its own (below)
+  ok("the lock is free: what the stand-in left running was not handed it", not M.locked(lazy_root))
+  if grandchild then -- the stand-in's own leftover: a real second Neovim stops its own (below)
+    real_kill(grandchild, "sigkill")
+    vim.wait(3000, function() return gone(grandchild) end, 20)
+  end
   -- … nor is it waited for until a process it left lets go of its output
   vim.fn.delete(child_file)
-  stand_in("sleep 60 & echo $! > " .. child_file .. "; " .. leaves(plug_done) .. "; exit 0")
+  stand_in("sleep 60 3>&- & echo $! > " .. child_file .. "; " .. leaves(plug_done) .. "; exit 0")
   ok("this process takes the lock", M.lock(lazy_root))
   t0 = now_ms()
   result, how = M.update({ { name = "plug" } }, config, lazy_root)
@@ -1073,7 +1098,10 @@ do
   grandchild = tonumber(vim.trim(read(child_file) or ""))
   ok("an update whose process has ended is read at once, though a process it left holds its output",
     type(result) == "table" and result.complete == true and how == "exit 0" and ms < 15000 and #signals == 0, { result, how, ms, signals })
-  if grandchild then real_kill(grandchild, "sigkill") end
+  if grandchild then
+    real_kill(grandchild, "sigkill")
+    vim.wait(3000, function() return gone(grandchild) end, 20)
+  end
   M.update_command = real_update_command
 
   -- the REAL second Neovim stops what it started, itself: a build step that leaves a process running
@@ -1081,13 +1109,13 @@ do
 os.execute("sleep 120 > /dev/null 2>&1 & echo $! > " .. %q)
 ]]):format(child_file))
   vim.fn.delete(child_file)
-  local c019 = release("v0.1.9")
+  local c0110 = release("v0.1.10")
   signals = {}
   untried()
   r = M.run({ wanted = first, alone = true })
   grandchild = tonumber(vim.trim(read(child_file) or ""))
   eq("a real update whose build step left a process running: the plugin is updated",
-    { r.updated, r.unknown, r.error, head() }, { { "plug v0.1.8 → v0.1.9" }, {}, nil, c019 })
+    { r.updated, r.unknown, r.error, head() }, { { "plug v0.1.8 → v0.1.10" }, {}, nil, c0110 })
   ok("that process is stopped, by the second Neovim itself as its last act, and this process sent no signal",
     type(grandchild) == "number" and vim.wait(3000, function() return gone(grandchild) end, 20) and #signals == 0, { grandchild, signals, r.ended })
   said()
@@ -1096,7 +1124,7 @@ os.execute("sleep 120 > /dev/null 2>&1 & echo $! > " .. %q)
   write(work .. "/build.lua", [[
 vim.wait(120000, function() return false end, 50)
 ]])
-  local c0110 = release("v0.1.10")
+  local c0111 = release("v0.1.11")
   signals = {}
   M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = 6000, 60000 -- its own time, long before its starter would stop it
   untried()
@@ -1107,7 +1135,7 @@ vim.wait(120000, function() return false end, 50)
   eq("a real update whose build step never ends stops itself at its own time: nothing is known of the plugin",
     { r.updated, r.unknown, r.ended, r.unresolved, M.locked(lazy_root) }, { {}, { "plug" }, "signal 9", nil, false })
   ok("long before its starter would have stopped it, and its starter sent no signal", ms < 45000 and #signals == 0, { ms, signals })
-  ok("its checkout is at the release all the same: that is no proof of an update", head() == c0110, { head(), c0110 })
+  ok("its checkout is at the release all the same: that is no proof of an update", head() == c0111, { head(), c0111 })
   said()
   write(work .. "/build.lua", "-- nothing to build\n")
   M._kill = real_kill
@@ -1138,8 +1166,8 @@ do
     ["a commit to write that is no commit"] = { as_lazy, { plug = "main; rm -rf" } },
   }) do
     write(lf, c[1])
-    local answer = M.merge_lock(lf, c[2])
-    ok(name .. ": declined, and the file left byte for byte", vim.startswith(answer, "declined: ") and read(lf) == c[1], { answer, read(lf) })
+    local okm, answer = pcall(M.merge_lock, lf, c[2])
+    ok(name .. ": declined, and the file left byte for byte", okm and vim.startswith(tostring(answer), "declined: ") and read(lf) == c[1], { answer, read(lf) })
   end
   eq("a lock file that is not there is not made, and that is said",
     { M.merge_lock(sandbox .. "/no-lock.json", { plug = "feedbee" }), there(sandbox .. "/no-lock.json") }, { "declined: there is no lock file", false })
@@ -1157,10 +1185,10 @@ do
       local f = real_open(path, mode)
       return f and broken(f)
     end
-    local answer = M.merge_lock(lf, { plug = "feedbee" })
+    local okm, answer = pcall(M.merge_lock, lf, { plug = "feedbee" })
     M._open = real_open
     ok(name .. ": said as an error, the real file byte for byte as it was, and nothing left beside it",
-      vim.startswith(answer, "error: ") and read(lf) == as_lazy and not there(lf .. ".autovim-new"), { answer, read(lf) })
+      okm and vim.startswith(tostring(answer), "error: ") and read(lf) == as_lazy and not there(lf .. ".autovim-new"), { answer, read(lf) })
   end
   M._open = function() return nil end
   eq("a file beside it that cannot be opened: an error, the real file as it was", { vim.startswith(M.merge_lock(lf, { plug = "feedbee" }), "error: "), read(lf) }, { true, as_lazy })
