@@ -470,7 +470,7 @@ do
 io.open(%q, "a"):close()
 return { { "fake/extra", url = %q, build = ":ExtraBuild", lazy = false } }
 ]]):format(custom_mark, bare))
-  local before = vim.json.decode(assert(read(config .. "/lazy-lock.json"), "the install left no lock file"))
+  local before = vim.json.decode((assert(read(config .. "/lazy-lock.json"), "the install left no lock file")))
   local at_start, writer_seen, child_pid
   M._system = function(c, opts, on_exit)
     if is_update(c) then
