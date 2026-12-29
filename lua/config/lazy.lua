@@ -34,16 +34,24 @@ do
   vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
   if ok and type(report) == "table" and report.unresolved then
     -- one short line: a longer one stops the start at "Press ENTER"
+    local update = require("config.startup_update")
     local why = tostring(report.unresolved)
     local own = why == "the update could not be stopped" or why == "what the update started is still running"
     local another = why == "interrupted" or why == "timed out"
-    require("config.startup_update").say_now(
+    update.say_now(
       own and "AutoVim: started WITHOUT plugins: its own update still runs"
         or another and "AutoVim: started WITHOUT plugins: another Neovim updates them"
-        or "AutoVim: started WITHOUT plugins: an update may be running",
+        or "AutoVim: started WITHOUT plugins (:messages says why)",
       "WarningMsg",
       true
     )
+    -- the whole of it, with the lock's file and the way out, once the editor is up
+    vim.api.nvim_create_autocmd("VimEnter", {
+      once = true,
+      callback = function()
+        vim.schedule(function() vim.notify(update.why_no_plugins(report), vim.log.levels.WARN) end)
+      end,
+    })
     return
   end
 end

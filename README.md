@@ -241,8 +241,10 @@ starts, so a new patch release needs no `:Lazy update`:
   is given only the plugins being updated, loads none of them, and installs
   nothing that is merely missing.
 - **Each plugin is reported by itself:** updated; failed, when a step of its
-  update ended in an error (a build step, say: `:Lazy build <name>` runs it
-  again); not updated; or not known, when the update was stopped or left no
+  update ended in an error (a `make build` that fails, say). A failed one is
+  not tried again at the next start: the notice names what to run once the
+  cause is put right, `:Lazy build <name>` when its files are the new
+  release's already; not updated; or not known, when the update was stopped or left no
   word (a checkout at the new release is not taken for an update on its
   own). What the second Neovim printed is kept in `startup-update.log` under
   `:echo stdpath("state")`, in `autovim/`.
@@ -262,8 +264,11 @@ starts, so a new patch release needs no `:Lazy update`:
   half minutes) with the update still running, or it cannot tell whether an
   update is running (the lock's file cannot be opened, say). It is a bare
   editor for that one session, rather than one that loaded a folder while it
-  was changing. Start it again when the update is done.
-  `:lua =vim.g.autovim_startup_update.unresolved` says which it was.
+  was changing. Start it again when the update is done. Once the editor is
+  up it says why in full (`:messages`), with the lock's file by name. If
+  that reason never passes (the lock's file is one you cannot read, say),
+  remove the file, or set `AUTOVIM_READ_ON_UNKNOWN_LOCK=1`: a start then
+  reads on when it cannot tell, and still waits for a lock that is held.
 - **What is installed is the release that was chosen**, by its commit. If
   the release's tag is taken away between the look and the install, nothing
   else is installed in its place.

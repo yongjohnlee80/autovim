@@ -310,6 +310,21 @@ local function flock(fd, op)
   return false, "the lock could not be asked for (interrupted each time)", EINTR
 end
 
+---Open the lock's file to lock it: made if it is not there, for any user
+---to read (0644: a lock on it needs no more than a file opened for reading,
+---and a file one user's start made must not shut out another's, root's for
+---one). A file that is there and that this user may only read is opened
+---so: it can be locked all the same, and only its mark cannot be written.
+---@param path string
+---@return integer? fd, boolean? writable
+local function open_lock(path)
+  local fd = uv.fs_open(path, "a+", 420) -- 0644
+  if fd then return fd, true end
+  fd = uv.fs_open(path, "r", 0)
+  if fd then return fd, false end
+  return nil
+end
+
 ---Whether the lock's open file carries the mark; and write it when it does
 ---not (`write`): true when it is there afterwards.
 ---@param fd integer
@@ -363,8 +378,8 @@ function M.lock(lazy_root)
   local usable, why_not = M.lock_usable(lazy_root) -- the file can be locked, and is marked so, before it is
   if not usable then return false, why_not end
   local path = M.lock_file(lazy_root)
-  local fd = uv.fs_open(path, "a+", 384) -- 0600
-  if not fd then return false, "the lock's file could not be opened" end
+  local fd = open_lock(path)
+  if not fd then return false, "the lock's file could not be opened (" .. path .. ")" end
   local got, why = flock(fd, LOCK_EX + LOCK_NB)
   if not got then
     uv.fs_close(fd)
@@ -409,7 +424,7 @@ function M.look(lazy_root)
   local fd, err, name = uv.fs_open(path, "r", 0)
   if not fd then
     if name == "ENOENT" then return "free" end
-    return "unknown", "the lock's file could not be opened (" .. tostring(name or err) .. ")"
+    return "unknown", "the lock's file could not be opened: " .. path .. " (" .. tostring(name or err) .. ")"
   end
   local got, why, errno = flock(fd, LOCK_SH + LOCK_NB)
   local has_mark = marked(fd)
@@ -432,13 +447,14 @@ end
 ---@return boolean usable, string? why
 function M.lock_usable(lazy_root)
   if not M.can_lock() then return false, "this Neovim has no file lock" end
-  local fd = uv.fs_open(M.lock_file(lazy_root), "a+", 384) -- 0600
-  if not fd then return false, "the lock's file could not be opened" end
+  local path = M.lock_file(lazy_root)
+  local fd, writable = open_lock(path)
+  if not fd then return false, "the lock's file could not be opened (" .. path .. ")" end
   local got, why, errno = flock(fd, LOCK_SH + LOCK_NB)
   local usable = got or why == "held"
-  local has_mark = usable and marked(fd, true)
+  local has_mark = usable and marked(fd, writable)
   uv.fs_close(fd)
-  if usable and not has_mark then return false, "the lock's file could not be marked" end
+  if usable and not has_mark then return false, "the lock's file could not be marked (" .. path .. ")" end
   if usable then return true end
   if NO_LOCKS[errno] or errno == ENOLCK then return false, ("the file system gives no lock here (error %s)"):format(tostring(errno)) end
   return false, why
@@ -482,13 +498,23 @@ end
 ---that did not see the lock free has shown nothing about the plugin folder:
 ---its caller must not go on to read it (before_lazy says so, and
 ---config/lazy.lua then starts without plugins).
+---
+---One way round, the user's own: with AUTOVIM_READ_ON_UNKNOWN_LOCK=1 in the
+---environment a look that cannot tell lets the start read all the same (the
+---fourth answer says what was not known). It is for an "unknown" that never
+---passes, and it is the user's to judge that no update is running. A lock
+---that is held is waited for whatever is set.
 ---@param lazy_root? string
----@return integer waited_ms, boolean let_go, string? why
+---@return integer waited_ms, boolean let_go, string? why, string? read_on_unknown
 function M.wait_unlocked(lazy_root)
   local state, unknown = M.look(lazy_root)
   if state == "free" then return 0, true end
   local function cannot_tell(why) return "it could not be told whether a plugin update is running (" .. tostring(why) .. ")" end
-  if state == "unknown" then return 0, false, cannot_tell(unknown) end
+  if state == "unknown" then
+    -- the user's own word, for an "unknown" that never passes: read on all the same
+    if vim.env.AUTOVIM_READ_ON_UNKNOWN_LOCK == "1" then return 0, true, nil, cannot_tell(unknown) end
+    return 0, false, cannot_tell(unknown)
+  end
   local t0 = now_ms()
   M.say_now("AutoVim: waiting for another Neovim's update (Ctrl-C: no plugins)")
   local ok, why = M._wait(M.READER_WAIT_MS, function()
@@ -973,6 +999,22 @@ function M.merge_lock(lockfile, commits)
   return "written"
 end
 
+---lazy.nvim's way of running a program in a step (`Task:spawn`), made
+---strict. lazy.nvim makes a program that ends badly an error of its step
+---only where it shows the program's output itself, which a Neovim with no
+---screen does not: there a failed `make build` leaves its step done, and
+---its plugin would be called updated. In the update's own Neovim a program
+---that does not end well is an error of its step, whatever it printed.
+---@param spawn fun(self: table, cmd: any, opts?: table): boolean  lazy.nvim's own
+---@return fun(self: table, cmd: any, opts?: table): boolean
+function M.strict_spawn(spawn)
+  return function(self, cmd, opts)
+    local ok = spawn(self, cmd, opts)
+    if not ok then self:error("a program it ran did not end well: " .. tostring(type(cmd) == "table" and cmd[1] or cmd)) end
+    return ok
+  end
+end
+
 ---Whether this process was handed the lock, and has it to itself: for the
 ---second Neovim and for the lock's keeper, the one check.
 ---
@@ -1123,6 +1165,17 @@ function M.child_main(a)
   -- Neovim is lazy.nvim's own, as before.
   if not pcall(function() require("lazy.manage.task.git").origin = M.harmless_origin() end) then
     leave({ complete = false, why = "lazy.nvim's origin step could not be replaced, so nothing was updated", exit = 5 })
+    stop_all()
+    return 5
+  end
+  -- … and a program a step runs (a shell build step, git) that does not end
+  -- well is an error of that step here (strict_spawn): lazy.nvim's own way
+  -- says nothing of it in a Neovim with no screen.
+  if not pcall(function()
+    local Task = require("lazy.manage.task")
+    Task.spawn = M.strict_spawn(Task.spawn)
+  end) then
+    leave({ complete = false, why = "lazy.nvim's steps could not be made to say when a program fails, so nothing was updated", exit = 5 })
     stop_all()
     return 5
   end
@@ -1391,7 +1444,14 @@ local function say_later(r)
     local seen = " Run :Lazy to see the plugins; what the update printed is in " .. M.log_file()
     if #r.updated > 0 then M._notify("Updated at start: " .. table.concat(r.updated, ", "), vim.log.levels.INFO) end
     if #r.failed > 0 then
-      M._notify("The update failed for: " .. table.concat(r.failed, ", ") .. ". Run :Lazy to see what it said.", vim.log.levels.ERROR)
+      local run = {}
+      if #(r.to_build or {}) > 0 then run[#run + 1] = ":Lazy build " .. table.concat(r.to_build, " ") .. " (its files are the new release's already)" end
+      if #(r.to_update or {}) > 0 then run[#run + 1] = ":Lazy update " .. table.concat(r.to_update, " ") end
+      M._notify(
+        "The update failed for: " .. table.concat(r.failed, ", ") .. ". It is not tried again at the next start: once what stopped it is put right, run "
+          .. table.concat(run, ", and ") .. ". :Lazy shows what it said.",
+        vim.log.levels.ERROR
+      )
     end
     if #r.unknown > 0 then
       M._notify(
@@ -1529,6 +1589,7 @@ function M.run(o)
     local heads = ask_all(jobs, now_ms() + M.VERIFY_TIMEOUT_MS)
     local complete = type(result) == "table" and result.complete == true and type(result.plugins) == "table"
     local done, kept, broken, unknown, stopped, unbuilt = {}, {}, {}, {}, {}, {}
+    local to_build, to_update = {}, {} -- the failed ones: what puts each right, by where its checkout is
     for _, p in ipairs(pending) do
       local r = complete and result.plugins[p.name] or nil
       -- finished: its steps are done, by this update's own record, at the commit asked for, and its
@@ -1548,6 +1609,8 @@ function M.run(o)
         unknown[#unknown + 1] = p.name
       elseif r.state == "failed" then
         broken[#broken + 1] = ("%s (%s)"):format(p.name, tostring(r.step))
+        local list = heads[p.name] == p.commit and to_build or to_update
+        list[#list + 1] = p.name
       elseif r.state == "left" then
         kept[#kept + 1] = p.name .. " (its checkout comes from another address)"
       elseif r.state ~= "done" then
@@ -1557,6 +1620,7 @@ function M.run(o)
       end
     end
     report.updated, report.kept, report.failed, report.unknown = done, kept, broken, unknown
+    report.to_build, report.to_update = to_build, to_update
     report.ended = how
     if interrupted then
       report.interrupted, report.unbuilt = stopped, unbuilt
@@ -1620,14 +1684,38 @@ end
 ---@param o? table  as `run` takes
 function M.before_lazy(o)
   o = o or {}
-  local okw, waited, let_go, why = pcall(M.wait_unlocked, o.lazy_root)
+  local lock = M.lock_file(o.lazy_root)
+  local okw, waited, let_go, why, read_on = pcall(M.wait_unlocked, o.lazy_root)
   if not okw then -- the wait itself failed: nothing is known of the lock
-    return { checked = false, unresolved = "it could not be told whether a plugin update is running (" .. tostring(waited) .. ")" }
+    return { checked = false, lock = lock, unresolved = "it could not be told whether a plugin update is running (" .. tostring(waited) .. ")" }
   end
-  if not let_go then return { checked = false, waited_ms = waited, unresolved = why } end
+  if not let_go then return { checked = false, waited_ms = waited, lock = lock, unresolved = why } end
   local report = M.run(o)
   if waited > 0 then report.waited_ms = waited end
+  if read_on then report.read_on_unknown = read_on end
+  if report.unresolved then report.lock = lock end
   return report
+end
+
+---Why a start has no plugins, in full, for whoever asks after the start
+---(config/lazy.lua says it once the editor is up; the line it shows before
+---that is one short line). It names the lock's file, and for a look that
+---could not tell, the way out when that never passes.
+---@param report table  a report with `unresolved` set
+---@return string
+function M.why_no_plugins(report)
+  local why = tostring(report.unresolved)
+  local lock = tostring(report.lock or M.lock_file())
+  if why == "interrupted" or why == "timed out" then
+    return ("AutoVim started without plugins: another Neovim's plugin update was still running (the wait for it %s). Start again when it is done."):format(
+      why == "interrupted" and "was interrupted" or "ran out")
+  end
+  if why == "the update could not be stopped" or why == "what the update started is still running" then
+    return "AutoVim started without plugins: " .. why .. ", and may be writing the plugin folder. Start again when it is done; " .. M.log_file()
+      .. " has what the update printed."
+  end
+  return "AutoVim started without plugins: " .. why .. ". An update may be running, or the lock's file may be one this user cannot use: "
+    .. lock .. ". If this does not pass, see that you may read that file, or remove it; AUTOVIM_READ_ON_UNKNOWN_LOCK=1 starts with plugins all the same."
 end
 
 ---before_lazy, for config/lazy.lua to call before lazy.nvim's setup: what it
