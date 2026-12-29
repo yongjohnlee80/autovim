@@ -212,8 +212,8 @@ single-shot.
 
 ### Plugin releases at startup
 
-AutoVim's own plugins are the ones a spec pins with a caret (`version =
-"^0.4.0"`): auto-core, auto-agents, auto-finder, auto-run, AutoDoc, autodb,
+AutoVim's own plugins are the ones a stock spec pins with a caret (`version
+= "^0.4.0"`): auto-core, auto-agents, auto-finder, auto-run, AutoDoc, autodb,
 worktree and remote-sync. They are updated inside their pins when Neovim
 starts, so a new patch release needs no `:Lazy update`:
 
@@ -223,15 +223,25 @@ starts, so a new patch release needs no `:Lazy update`:
   release, close them all and start again.
 - **Only a session opened on a folder or on nothing** (`nvim`, `nvim .`),
   with a UI. `nvim file`, a commit message and a headless run skip it.
-- **It costs about a second at that start:** one round trip to each
-  plugin's remote, all at once, 2.5 seconds at most. Offline, it gives up
-  and says nothing.
+- **It costs about a second at that start:** each plugin's checkout and its
+  remote are read at once, and the whole look has 2.5 seconds at most.
+  Offline, it gives up and says nothing.
 - **It never crosses a pin.** `^0.4.0` takes `v0.4.x` and never `v0.5.0`.
   The update is lazy.nvim's own (`:Lazy update <names>` in a headless
   Neovim), so a plugin's build step runs and `lazy-lock.json` is rewritten,
-  as with an update by hand.
+  as with an update by hand. That one start waits for the build (autodb's
+  is a Go build), three minutes at most.
+- **A Neovim that starts while an update is being installed waits for it**,
+  whatever it was opened on, and then loads the plugins the update left.
+  If a second Neovim starts between the check and the update, the update is
+  given up for that start.
+- **The headless Neovim that installs the update loads no plugin at its
+  start**, so nothing of AutoVim's runs twice. If lazy.nvim cannot be told
+  so, the update is not made and a notice says why.
 - A plugin whose spec names a local folder (`dir`, `dev`), a `commit` or a
-  `tag` is left alone, a spec under `lua/custom/plugins/` included.
+  `tag` is left alone, and so is any plugin a file under
+  `lua/custom/plugins/` names: your own spec for a plugin means you look
+  after it.
 
 `AUTOVIM_NO_STARTUP_UPDATE=1` in the environment turns it off, and
 `:lua =vim.g.autovim_startup_update` shows what the last start did.
