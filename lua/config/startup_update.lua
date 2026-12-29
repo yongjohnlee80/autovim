@@ -735,7 +735,10 @@ function M.update(pending, config_dir, lazy_root)
   os.remove(M.result_file()) -- an answer is this update's, or there is none
   local proc = M._system(M.update_command(config_dir, lazy_root, names), { text = true, detach = true }, function(r) res = r end)
   M.set_writer(proc.pid)
-  local done = vim.wait(M.UPDATE_TIMEOUT_MS, function() return res ~= nil end, 50)
+  -- It has ended when its process has: vim.system answers only once its output is closed too,
+  -- and a process it left behind may hold that open long after it is gone.
+  local function ended() return res ~= nil or (proc.is_closing ~= nil and proc:is_closing()) end
+  local done = vim.wait(M.UPDATE_TIMEOUT_MS, ended, 50)
   if not done then
     pcall(uv.kill, -proc.pid, "sigkill") -- the group: the headless Neovim and whatever it started
     pcall(function() proc:kill(9) end)
@@ -744,7 +747,12 @@ function M.update(pending, config_dir, lazy_root)
     keep_log("stopped: it did not end in time", res)
     return false, "it did not end in time and was stopped"
   end
-  stop_group(proc.pid) -- nothing it started outlives it
+  stop_group(proc.pid) -- nothing it started outlives it, and its output is closed with what held it
+  vim.wait(5000, function() return res ~= nil end, 20)
+  if not res then -- a process that left its group (a daemon) still holds the output
+    keep_log("ended, and its output was never closed", nil)
+    return false, "it ended, and how it ended could not be read", (M.read_result())
+  end
   keep_log(("exit %d"):format(res.code), res)
   local failed, raised = M.read_result()
   if res.code == 2 then return false, "a step of the update failed", failed end

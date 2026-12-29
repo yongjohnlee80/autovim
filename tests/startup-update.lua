@@ -148,6 +148,11 @@ local function lock_line()
   end
   return nil
 end
+---The real lock file of a config, read: {} when it is not there or is no JSON (half written).
+local function lock_file(config_dir)
+  local okd, v = pcall(vim.json.decode, read(config_dir .. "/lazy-lock.json") or "{}")
+  return (okd and type(v) == "table") and v or {}
+end
 ---Put a lock there as another process would have left it; its file's name.
 local fakes = 0
 local function fake_lock(pid, at, writer)
@@ -529,7 +534,7 @@ return { { "fake/extra", url = %q, build = ":ExtraBuild", lazy = false } }
     { read(loaded_mark), read(sourced_mark) }, {})
   ok("it read no custom spec", not there(custom_mark))
   ok("and installed nothing that was merely missing", not there(lazy_root .. "/extra"))
-  local after = vim.json.decode(read(config .. "/lazy-lock.json") or "{}")
+  local after = lock_file(config)
   eq("the real lock file has the plugin's new commit", after.plug, { branch = before.plug.branch, commit = c011 })
   before.plug.commit = c011
   eq("and every other line of it as before", after, before)
@@ -669,7 +674,7 @@ error("the build step of six fails on purpose")
   eq("the checkout is at the release all the same: the build step runs after it", head(), c013)
   eq("the plugin is reported as failed, with the step, and not as updated or kept back",
     { r.updated, r.kept, r.failed, r.error }, { {}, {}, { "plug (build)" } })
-  eq("the lock file says where the checkout is", (vim.json.decode(read(config .. "/lazy-lock.json") or "{}").plug or {}).commit, c013)
+  eq("the lock file says where the checkout is", (lock_file(config).plug or {}).commit, c013)
   eq("the lock is free, and no plugin was loaded", { M.lock_holder(), read(loaded_mark), read(sourced_mark) }, {})
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
@@ -726,7 +731,7 @@ f:close()
   ok("the plugin, whose own steps all ended well, is reported as updated, and what was raised as the update's error",
     vim.deep_equal({ r.updated, r.kept, r.failed, head() }, { { "plug v0.1.4 → v0.1.5" }, {}, {}, c015 })
       and type(r.error) == "string" and r.error:match("^lazy%.nvim raised: .*assertion failed") ~= nil, r)
-  eq("the real lock file has its commit", (vim.json.decode(read(config .. "/lazy-lock.json") or "{}").plug or {}).commit, c015)
+  eq("the real lock file has its commit", (lock_file(config).plug or {}).commit, c015)
   eq("and the lock is free", M.lock_holder(), nil)
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 1 end, 10)
@@ -895,14 +900,46 @@ do
   ok("both are stopped", vim.wait(3000, function() return group_pid and grandchild and gone(group_pid) and gone(grandchild) end, 20))
   ok("the lock named the group while it ran", (lock_line() or ""):match(" " .. tostring(group_pid) .. "\n$") ~= nil, { lock_line() })
 
-  -- a stand-in that ends well and leaves a process of its own behind
+  -- a stand-in that ends well and leaves a process of its own behind, with an output of its own
+  -- (as a program that goes on in the background has)
   vim.fn.delete(child_file)
-  stand_in("sleep 30 & echo $! > " .. child_file .. "; " .. says_none_failed() .. "; exit 0")
+  stand_in("sleep 30 > /dev/null 2>&1 & echo $! > " .. child_file .. "; " .. says_none_failed() .. "; exit 0")
   local failed
+  t0 = now_ms()
   done, err, failed = M.update({ { name = "plug" } }, config, lazy_root)
+  ms = now_ms() - t0
   grandchild = tonumber(vim.trim(read(child_file) or ""))
   eq("an update that ends well, saying no plugin's failed, is reported so", { done, err, failed }, { true, nil, {} })
-  ok("and what it left running is stopped before this returns", type(grandchild) == "number" and gone(grandchild), grandchild)
+  ok("and what it left running is stopped before this returns, long before that would have ended by itself",
+    type(grandchild) == "number" and gone(grandchild) and ms < 15000, { grandchild, ms })
+
+  -- the same, the process left behind holding the update's own output open: the update has ended
+  -- when its process has, and is not waited for until what it left lets go of its output
+  vim.fn.delete(child_file)
+  stand_in("sleep 30 & echo $! > " .. child_file .. "; " .. says_none_failed() .. "; exit 0")
+  t0 = now_ms()
+  done, err, failed = M.update({ { name = "plug" } }, config, lazy_root)
+  ms = now_ms() - t0
+  grandchild = tonumber(vim.trim(read(child_file) or ""))
+  eq("an update whose process has ended is reported, with what it left holding its output", { done, err, failed }, { true, nil, {} })
+  ok("it was not waited for until that let go, and that was stopped",
+    type(grandchild) == "number" and gone(grandchild) and ms < 15000, { grandchild, ms })
+
+  -- and one that left the update's process group (a daemon, here by setsid) and holds the output:
+  -- it is not this module's to stop, and the update is not waited for until it lets go
+  if vim.fn.executable("setsid") == 1 then
+    vim.fn.delete(child_file)
+    stand_in("setsid sleep 30 & echo $! > " .. child_file .. "; " .. says_none_failed() .. "; exit 0")
+    t0 = now_ms()
+    done, err, failed = M.update({ { name = "plug" } }, config, lazy_root)
+    ms = now_ms() - t0
+    eq("an update that left a process outside its group holding its output: its end could not be read, what its plugins' steps said could",
+      { done, err, failed }, { false, "it ended, and how it ended could not be read", {} })
+    ok("and it was not waited for until that process let go", ms < 15000, ms)
+    local daemon = tonumber(vim.trim(read(child_file) or ""))
+    if daemon then pcall(uv.kill, daemon, "sigkill") end
+    vim.wait(3000, function() return daemon == nil or gone(daemon) end, 20)
+  end
 
   -- one that ends well and says nothing of its plugins is not taken for an update; nor is what an
   -- earlier one said taken for its answer
