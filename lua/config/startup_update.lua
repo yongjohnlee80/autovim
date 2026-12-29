@@ -1017,11 +1017,11 @@ function M.child_main(a)
   -- own way (SIGTERM: git takes its lock files away on that), and a moment
   -- later everything is stopped. This process holds the lock until then, so
   -- no start reads a folder that is still being written.
-  local asked = false
+  local told_to_stop = false
   local usr1 = uv.new_signal()
   usr1:start("sigusr1", function()
-    if asked then return end
-    asked = true
+    if told_to_stop then return end
+    told_to_stop = true
     vim.schedule(function()
       pcall(function() require("lazy.manage.process").abort() end)
     end)
