@@ -1308,6 +1308,9 @@ do
     ok("why a start has no plugins, for a look that could not tell: the lock's file, that it is not to be removed, and the variable that reads on, for one start with no other Neovim running",
       whole:find(file, 1, true) ~= nil and whole:find("Do not remove that file", 1, true) ~= nil and whole:find("or remove it", 1, true) == nil
         and whole:find("AUTOVIM_READ_ON_UNKNOWN_LOCK=1", 1, true) ~= nil and whole:find("once no Neovim of yours is running at all", 1, true) ~= nil, whole)
+    local function times(text, part) return select(2, text:gsub(vim.pesc(part), "")) end
+    local no_path = M.why_no_plugins({ unresolved = "it could not be told whether a plugin update is running (the lock could not be asked for (error 5))", lock = file })
+    eq("it names the lock's file once, whether or not the reason does", { times(whole, file), times(no_path, file) }, { 1, 1 })
     ok("for a wait that ran out it says another Neovim's update was running, and for this start's own update, that",
       M.why_no_plugins({ unresolved = "timed out" }):find("another Neovim's plugin update was still running", 1, true) ~= nil
         and M.why_no_plugins({ unresolved = "the update could not be stopped" }):find("the update could not be stopped", 1, true) ~= nil)
@@ -1385,6 +1388,42 @@ do
     res.code == 0 and (read(says) or ""):find('unresolved = "timed out"', 1, true) ~= nil and (read(says) or ""):find("lazy_set_up = false", 1, true) ~= nil
       and ((res.stdout or "") .. (res.stderr or "")):find("started WITHOUT plugins", 1, true) ~= nil,
     { res.code, read(says), res.stderr })
+
+  -- … and in a REAL terminal, where the editor comes up and stays: after a wait that ran out the one
+  -- short line has said it, and nothing more stops the start ("Press ENTER"). The whole reason is
+  -- said once the editor is up only where a look could not tell: there it is needed, and is to be read.
+  do
+    local back_to = vim.api.nvim_get_current_buf()
+    ---The real lua/config/lazy.lua in a terminal of its own, with `setup` run first. Its screen when
+    ---`shown` is first on it (nil when it never is), and its screen two seconds later. A screen is
+    ---read as one run of text: a line that the terminal broke is whole again.
+    local function real_start(setup, shown)
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_set_current_buf(buf)
+      local job = vim.fn.jobstart({ vim.v.progpath, "-u", "NONE", "--cmd", "set rtp^=" .. root, "--cmd", "lua " .. setup, "-c", "lua require('config.lazy')" }, { term = true })
+      local function screen() return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "") end
+      local at_first
+      vim.wait(30000, function()
+        local now = screen()
+        if now:find(shown, 1, true) then at_first = now end
+        return at_first ~= nil
+      end, 50)
+      vim.wait(2000, function() return false end, 100)
+      local later = screen()
+      vim.fn.jobstop(job)
+      vim.fn.jobwait({ job }, 10000)
+      vim.api.nvim_set_current_buf(back_to)
+      vim.api.nvim_buf_delete(buf, { force = true })
+      return at_first, later
+    end
+    local at_first, later = real_start("require('config.startup_update').READER_WAIT_MS = 500", "started WITHOUT plugins")
+    ok("the real lua/config/lazy.lua in a real terminal, its wait run out: the short line is said, and two seconds into the session nothing has stopped it at \"Press ENTER\" and no longer reason was put on the screen",
+      at_first ~= nil and at_first:find("another Neovim updates them", 1, true) ~= nil and later:find("Press ENTER", 1, true) == nil and later:find("Do not remove", 1, true) == nil,
+      { at_first, later })
+    at_first, later = real_start("require('config.startup_update')._flock = function() return false, 5 end", "Do not remove")
+    ok("the same where a look cannot tell: once the editor is up the whole reason is on the screen, with what not to do with the lock's file",
+      at_first ~= nil and at_first:find("Do not remove", 1, true) ~= nil, { at_first, later })
+  end
 
   -- a REAL second Neovim started while another process holds the lock: it waits, and goes on when
   -- the lock is let go
@@ -1525,6 +1564,92 @@ os.exit(0)
     M.unlock()
     if kh and not kh:is_closing() then kh:close() end
     eq("a keeper with a file that is no pipe where its word would go: it keeps and ends as ever, and writes nothing into that file", { kcode, read(bystander) }, { 0, "" })
+  end
+  do -- A group of which only ended processes are left, which nobody collects (a container whose first
+    -- process is no init): the system says the group is there, and nothing of it can run any more.
+    local gone_as_it_is, members_as_it_is = M._group_gone, M._group_members
+    local readings = 0
+    M._group_gone = function() return false end -- the system says each of these groups is there
+    local function listed(...)
+      local answers, n = { ... }, 0
+      M._group_members = function()
+        readings = readings + 1
+        n = math.min(n + 1, #answers)
+        return answers[n] or nil
+      end
+    end
+    local ended, living = { pid = 11, ended = true }, { pid = 12, ended = false }
+    listed({ ended, ended })
+    eq("a group that is there, every member of it ended: nothing of it can run any more, by two readings", { M.group_over(900001), readings }, { true, 2 })
+    listed({ ended, living })
+    eq("one with a member that has not ended is not over", M.group_over(900002), false)
+    listed({ ended }, { ended, living })
+    eq("all ended at one reading and a living member at the next (one born meanwhile): not over", M.group_over(900003), false)
+    listed({})
+    eq("a group that is there with no member listed has shown nothing: not over", M.group_over(900004), false)
+    listed(false)
+    eq("and where the members cannot be read at all, only a group that is gone is over", M.group_over(900005), false)
+    listed({ ended })
+    readings = 0
+    local first_asked, asked_again = M.group_over(900006), M.group_over(900006)
+    eq("a group is read member by member no more than once in its time, however often it is asked about", { first_asked, asked_again, readings }, { true, false, 2 })
+    M._group_gone, M._group_members = gone_as_it_is, members_as_it_is
+    if uv.os_uname().sysname == "Linux" then
+      -- a REAL one: a process that leads a session of its own and ends, under a parent that collects nothing
+      local zfile = sandbox .. "/ended-and-not-collected.pid"
+      vim.fn.delete(zfile)
+      -- (the sandbox's path has nothing in it that a shell reads: it is written as it is, inside the quotes)
+      local uncollecting = vim.system({ "sh", "-c", "setsid sh -c 'echo $$ > " .. zfile .. "' & exec sleep 120" })
+      vim.wait(10000, function() return tonumber(vim.trim(read(zfile) or "")) ~= nil end, 20)
+      local z = tonumber(vim.trim(read(zfile) or ""))
+      local function its_members() return z and M._group_members(z) or nil end
+      vim.wait(5000, function()
+        local m = its_members() or {}
+        return #m == 1 and m[1].ended
+      end, 20)
+      eq("a REAL group whose one member has ended and is not collected: the system says the group is there, its member is listed as ended, and it is over",
+        { z and M._group_gone(z), its_members(), z and M.group_over(z) }, { false, { { pid = z, ended = true } }, true })
+      -- the keeper lets go for such a group, the lock in its hand
+      ok("this process takes the lock", M.lock(lazy_root))
+      local kargv, kcode = M.keeper_command(lazy_root, z or 1), nil
+      local kh = real_spawn(kargv[1], { args = vim.list_slice(kargv, 2), stdio = { nil, nil, nil, M.lock_fd() }, detached = true }, function(c) kcode = c end)
+      M.unlock()
+      vim.wait(15000, function() return kcode ~= nil end, 20)
+      eq("a keeper whose group has only that ended member left lets go, though the system says the group is there",
+        { kcode, z and M._group_gone(z), (M.look(lazy_root)) }, { 0, false, "free" })
+      if kcode == nil and kh then uv.kill(kh:get_pid(), "sigkill") end
+      if kh and not kh:is_closing() then kh:close() end
+      uncollecting:kill(9)
+      -- the control: an ended member beside a living one. The group's leader lives and collects nothing.
+      local lh, leader = uv.spawn("sh", { args = { "-c", "sleep 0.2 & exec sleep 120" }, detached = true }, function() end)
+      vim.wait(5000, function()
+        local m = M._group_members(leader) or {}
+        return #m == 2 and (m[1].ended or m[2].ended)
+      end, 20)
+      local both = M._group_members(leader) or {}
+      eq("the control: a REAL group with an ended member and a living one is not over",
+        { #both, #both == 2 and (both[1].ended ~= both[2].ended), M.group_over(leader) }, { 2, true, false })
+      uv.kill(-leader, "sigkill")
+      if lh and not lh:is_closing() then lh:close() end
+    end
+  end
+  do -- The keeper can be ended from outside (at a logout, or by hand): it takes the signal.
+    local sleeper, sleeper_pid = uv.spawn("sleep", { args = { "60" }, detached = true }, function() end)
+    ok("this process takes the lock", M.lock(lazy_root))
+    local kargv, kended = M.keeper_command(lazy_root, sleeper_pid), nil
+    local kh, kpid = real_spawn(kargv[1], { args = vim.list_slice(kargv, 2), stdio = { nil, nil, nil, M.lock_fd() }, detached = true }, function(c, sgn) kended = { c, sgn } end)
+    M.unlock()
+    vim.wait(1500, function() return false end, 50) -- it is up, and keeping
+    local kept_before = { kended, (M.look(lazy_root)) }
+    uv.kill(kpid, "sigterm")
+    vim.wait(8000, function() return kended ~= nil end, 20)
+    eq("a keeper told to end (SIGTERM) ends, its group still there, and the lock is then free",
+      { kept_before, kended ~= nil, gone(sleeper_pid), (M.look(lazy_root)) }, { { nil, "held" }, true, false, "free" })
+    if kended == nil then uv.kill(kpid, "sigkill") end
+    uv.kill(-sleeper_pid, "sigkill")
+    for _, h in ipairs({ sleeper, kh }) do
+      if h and not h:is_closing() then h:close() end
+    end
   end
   -- which groups are gone: only one the system says is not there
   local my_group = tonumber(sh({ "ps", "-o", "pgid=", "-p", tostring(me) }))
@@ -1729,6 +1854,24 @@ do
   ok("and is free when the worker is gone", vim.wait(8000, function() return (M.look(lazy_root)) == "free" end, 20), (M.look(lazy_root)))
   said()
 
+  -- A second Neovim that has ended, its group still there to the system with only ended members
+  -- left (nobody collects them): the update is over, and this start goes on.
+  do
+    local gone_as_it_is, members_as_it_is, look_ms = M._group_gone, M._group_members, M.ENDED_LOOK_MS
+    M._group_gone = function() return false end
+    M._group_members = function() return { { pid = started or 1, ended = true } } end
+    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS, M.ENDED_LOOK_MS = 400, 200, 300, 50
+    stand_in(leaves(plug_done) .. "; exit 0")
+    ok("this process takes the lock", M.lock(lazy_root))
+    result, how, left = M.update({ { name = "plug" } }, config, lazy_root)
+    M.unlock()
+    M._group_gone, M._group_members, M.ENDED_LOOK_MS = gone_as_it_is, members_as_it_is, look_ms
+    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS = limit, grace, group_grace
+    eq("an update whose group is still there with only ended members left: it is over, and nothing of it is taken for running",
+      { type(result) == "table" and result.complete, how, left }, { true, "exit 0", nil })
+    ok("and the lock is free: the keeper sees the group gone", vim.wait(5000, function() return (M.look(lazy_root)) == "free" end, 20), (M.look(lazy_root)))
+  end
+
   -- A keeper ended from outside while an update runs: nothing may be written with no keeper, so the
   -- update is stopped, by this process's own child's pid.
   do
@@ -1754,11 +1897,14 @@ do
     signals = {}
     stand_in("sleep 60")
     ok("this process takes the lock", M.lock(lazy_root))
+    t0 = now_ms()
     result, how, left = M.update({ { name = "plug" } }, config, lazy_root)
+    ms = now_ms() - t0
     M._wait, M._spawn_keeper, M.KEEPER_GONE_MS = real_wait, spawn_keeper, gone_ms
     M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = limit, grace
     eq("a keeper ended from outside while the update runs: the update is stopped, by its own pid, and nothing of it is left running",
       { result, how, left, signals }, { nil, "it was stopped: the lock's keeper ended before it did", nil, { { started and -started, "sigkill" } } })
+    ok("as soon as the keeper is seen to have ended, and not at the end of the update's own time", ms >= 1500 and ms < 5000, ms)
     M.unlock()
     eq("and the lock is free", (M.look(lazy_root)), "free")
   end
