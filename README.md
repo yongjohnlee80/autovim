@@ -255,7 +255,8 @@ starts, so a new patch release needs no `:Lazy update`:
   the update has died, and it is free the moment the writer is gone.
   A small keeper process holds it too, for as long as anything the update
   started in its own process group is still running, whichever Neovim is
-  closed or killed meanwhile. A program a build step puts in a session of
+  closed or killed meanwhile; the update changes nothing until that keeper
+  has said it holds the lock. A program a build step puts in a session of
   its own (a daemon) is outside that, and does not keep later starts
   waiting. If a second Neovim starts between the check and the update, the
   update is given up for that start.
@@ -265,10 +266,18 @@ starts, so a new patch release needs no `:Lazy update`:
   update is running (the lock's file cannot be opened, say). It is a bare
   editor for that one session, rather than one that loaded a folder while it
   was changing. Start it again when the update is done. Once the editor is
-  up it says why in full (`:messages`), with the lock's file by name. If
-  that reason never passes (the lock's file is one you cannot read, say),
-  remove the file, or set `AUTOVIM_READ_ON_UNKNOWN_LOCK=1`: a start then
-  reads on when it cannot tell, and still waits for a lock that is held.
+  up it says why in full (`:messages`), with the lock's file by name.
+  **Do not remove the lock's file** to get past this: an update that is
+  running holds its lock through that file, and with the file gone a start
+  reads the folder under it. If the reason never passes, see first that you
+  may read the file (its owner can make it readable). Then, once no Neovim
+  of yours is running at all (`pgrep -a nvim` prints nothing: an update and
+  its lock's keeper are Neovims too), start once with
+  `AUTOVIM_READ_ON_UNKNOWN_LOCK=1`. That start reads on when it cannot
+  tell, says so once it is up, and still waits for a lock it can see is
+  held. It cannot see a holder that the failing look hides, so if an update
+  is running after all it loads a folder that is changing: it is for that
+  one start, not for your shell's profile.
 - **What is installed is the release that was chosen**, by its commit. If
   the release's tag is taken away between the look and the install, nothing
   else is installed in its place.

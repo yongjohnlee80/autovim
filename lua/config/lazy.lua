@@ -54,6 +54,16 @@ do
     })
     return
   end
+  -- A start that read the plugin folder on the user's own word, without
+  -- knowing whether an update is running, says so once the editor is up.
+  if ok and type(report) == "table" and report.read_on_unknown then
+    vim.api.nvim_create_autocmd("VimEnter", {
+      once = true,
+      callback = function()
+        vim.schedule(function() vim.notify(require("config.startup_update").why_read_on(report), vim.log.levels.WARN) end)
+      end,
+    })
+  end
 end
 
 -- User-owned plugin overrides (NvChad-style). When the user has
