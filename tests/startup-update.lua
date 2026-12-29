@@ -685,6 +685,10 @@ return { { "fake/plug", version = "^0.2.0" } }
   vim.fn.delete(sourced_mark)
   vim.fn.delete(custom_mark)
   eq("and left the plugin where it was", head(), c010)
+  -- That ordinary Neovim installed the user's missing plugin, as lazy.nvim does at a start. It is
+  -- taken away again, so that it is missing when the second Neovim runs: that one must not install it.
+  ok("the control installed the user's own missing plugin, as an ordinary start does", there(lazy_root .. "/extra"))
+  vim.fn.delete(lazy_root .. "/extra", "rf")
 
   local before = vim.json.decode((assert(read(config .. "/lazy-lock.json"), "the install left no lock file")))
   local at_start
