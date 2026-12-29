@@ -254,9 +254,14 @@ starts, so a new patch release needs no `:Lazy update`:
   between the check and the update, the update is given up for that start.
 - **A Neovim that cannot wait it out starts without plugins**, and says so:
   when you press Ctrl-C during the wait, or the wait runs out (three and a
-  half minutes) with the update still running. It is a bare editor for that
-  one session, rather than one that loaded a folder while it was changing.
-  Start it again when the update is done.
+  half minutes) with the update still running, or it cannot tell whether an
+  update is running (the lock's file cannot be opened, say). It is a bare
+  editor for that one session, rather than one that loaded a folder while it
+  was changing. Start it again when the update is done.
+  `:lua =vim.g.autovim_startup_update.unresolved` says which it was.
+- **What is installed is the release that was chosen**, by its commit. If
+  the release's tag is taken away between the look and the install, nothing
+  else is installed in its place.
 - A plugin is left alone when its spec names a local folder (`dir`, `dev`),
   a `commit` or a `tag`, or has a build step that is a `:command` or a
   function (lazy.nvim loads a plugin to run those). So is any plugin a file
