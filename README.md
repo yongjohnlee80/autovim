@@ -246,9 +246,10 @@ starts, so a new patch release needs no `:Lazy update`:
   whatever it was opened on, and then loads the plugins the update left.
   The lock is the operating system's own, on a file beside the plugin
   folder, held by whatever is writing: it holds when the Neovim that began
-  the update has died, and it is free the moment the writer is gone. If a
-  second Neovim starts between the check and the update, the update is
-  given up for that start.
+  the update has died, and it is free the moment the writer is gone.
+  Nothing the writer starts holds it: a build step that leaves a program
+  running does not keep later starts waiting. If a second Neovim starts
+  between the check and the update, the update is given up for that start.
 - **A Neovim that cannot wait it out starts without plugins**, and says so:
   when you press Ctrl-C during the wait, or the wait runs out (three and a
   half minutes) with the update still running. It is a bare editor for that

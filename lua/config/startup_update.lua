@@ -54,7 +54,9 @@
 --   * The Neovim that updates takes the lock and hands the open file to the
 --     second Neovim it starts, which begins only if it holds it (child_main).
 --     From then on the writer holds the lock for as long as it lives, also
---     when its starter has died.
+--     when its starter has died. It keeps the open file to itself: nothing
+--     it starts (git, a build step, what a build step leaves running) holds
+--     the lock.
 --   * With the lock held, the process list is read a second time. A Neovim
 --     that started before the lock was taken is running by then, and the
 --     update is given up; one that starts after it waits.
@@ -186,10 +188,12 @@ local ffi_ok, ffi = pcall(require, "ffi")
 if ffi_ok then
   pcall(ffi.cdef, [[
     int flock(int fd, int operation);
+    int fcntl(int fd, int cmd, ...);
     int getpgrp(void);
   ]])
 end
 local LOCK_SH, LOCK_EX, LOCK_NB = 1, 2, 4 -- the same on Linux and on macOS
+local F_SETFD, FD_CLOEXEC = 2, 1 -- the same on Linux and on macOS
 
 ---@param fd integer
 ---@param op integer
@@ -197,6 +201,17 @@ local LOCK_SH, LOCK_EX, LOCK_NB = 1, 2, 4 -- the same on Linux and on macOS
 local function flock(fd, op)
   if not ffi_ok then return false end
   local ok, rc = pcall(function() return ffi.C.flock(fd, op) end)
+  return ok and rc == 0
+end
+
+---Keep an open file to this process: no program it starts is handed it
+---(close-on-exec). A file handed over as a start's own descriptor is open
+---in every program that start runs, unless it says otherwise.
+---@param fd integer
+---@return boolean
+local function keep_to_self(fd)
+  if not ffi_ok then return false end
+  local ok, rc = pcall(function() return ffi.C.fcntl(fd, F_SETFD, ffi.new("int", FD_CLOEXEC)) end)
   return ok and rc == 0
 end
 
@@ -701,8 +716,8 @@ end
 ---     nothing is done
 ---  5  lazy.nvim could not be asked how the steps went, or the result could
 ---     not be written
----  7  it was not handed the lock, or the Neovim that started it is gone
----     already: nothing is done
+---  7  it was not handed the lock, could not keep it to itself, or the
+---     Neovim that started it is gone already: nothing is done
 ---
 ---It begins only as the holder of the lock: descriptor LOCK_FD must be the
 ---lock's own file, and the lock on it must be had at once, which it is when
@@ -710,7 +725,9 @@ end
 ---open file, and both have it), and is not when the file is locked through
 ---any other. So nothing is written to a plugin folder by a process that
 ---does not hold the lock, and the lock stays held for as long as this
----process lives, whatever becomes of its starter.
+---process lives, whatever becomes of its starter. It keeps the open file to
+---itself: no program it starts holds the lock, so the lock is free when
+---this process and its starter are gone, whatever a build step left behind.
 ---
 ---lazy.nvim is given the cut-down specs of the names and nothing else: no
 ---project's own spec file (`local_spec`, a `.lazy.lua` in the working folder
@@ -741,6 +758,11 @@ function M.child_main(a)
   local mine, its = uv.fs_fstat(M.LOCK_FD), uv.fs_stat(lock_path)
   local handed = mine ~= nil and its ~= nil and mine.ino == its.ino and mine.dev == its.dev and flock(M.LOCK_FD, LOCK_EX + LOCK_NB)
   if not handed then return 7 end
+  -- The lock is this process's and its starter's, and no one else's. git, a
+  -- build step, and whatever a build step leaves running would each be
+  -- handed the open file with the rest of what is open here, and hold the
+  -- lock for as long as they live: a daemon, for ever.
+  if not keep_to_self(M.LOCK_FD) then return 7 end
   if uv.os_getppid() ~= parent then return 7 end -- its starter is gone before anything was begun
   local me = uv.os_getpid()
   local leads = (pcall(function() return ffi.C.getpgrp end)) and ffi.C.getpgrp() == me

@@ -66,7 +66,8 @@
 --       signal to the group of the process just started; one that cannot be
 --       stopped keeps the lock, and the start is told so; one that ends is
 --       sent no signal; the REAL second Neovim stops what a build step left
---       running, and stops itself at its own time.
+--       running, and stops itself at its own time; a process its build step
+--       put outside its group goes on, and does not hold the lock.
 --   [11] the real lock file: one plugin's commit changed on its own line and
 --       every other byte kept; a file it does not know how to change, and a
 --       write that does not end well, leave it byte for byte as it was.
@@ -1071,7 +1072,7 @@ do
   -- an update that ends by itself is sent no signal, whatever it left running
   signals = {}
   vim.fn.delete(child_file)
-  -- (the stand-in's leftover closes descriptor 3: nothing a real second Neovim starts is handed the lock)
+  -- (the stand-in's leftover closes descriptor 3, as the real second Neovim does for all it starts: below)
   stand_in("sleep 60 3>&- > /dev/null 2>&1 & echo $! > " .. child_file .. "; " .. leaves(plug_done) .. "; exit 0")
   ok("this process takes the lock", M.lock(lazy_root))
   t0 = now_ms()
@@ -1120,11 +1121,38 @@ os.execute("sleep 120 > /dev/null 2>&1 & echo $! > " .. %q)
     type(grandchild) == "number" and vim.wait(3000, function() return gone(grandchild) end, 20) and #signals == 0, { grandchild, signals, r.ended })
   said()
 
+  -- the REAL second Neovim keeps the lock to itself: a build step that puts a process outside its
+  -- group (a daemon). That process is not stopped, and it was not handed the lock's open file, so
+  -- the lock is free when the update has ended and no later start waits for a daemon.
+  write(work .. "/build.lua", ([[
+local _, pid = vim.uv.spawn("sleep", { args = { "120" }, detached = true }, function() end)
+local f = assert(io.open(%q, "w"))
+f:write(tostring(pid))
+f:close()
+]]):format(child_file))
+  vim.fn.delete(child_file)
+  local c0111 = release("v0.1.11")
+  signals = {}
+  untried()
+  r = M.run({ wanted = first, alone = true })
+  grandchild = tonumber(vim.trim(read(child_file) or ""))
+  eq("a real update whose build step put a process outside its group: the plugin is updated",
+    { r.updated, r.unknown, r.error, head() }, { { "plug v0.1.10 → v0.1.11" }, {}, nil, c0111 })
+  ok("that process goes on: it is not this update's to stop, and no signal was sent",
+    type(grandchild) == "number" and not gone(grandchild) and #signals == 0, { grandchild, signals, r.ended })
+  ok("and it does not hold the lock: the second Neovim kept the open file to itself", not M.locked(lazy_root))
+  if grandchild then
+    real_kill(grandchild, "sigkill")
+    vim.wait(3000, function() return gone(grandchild) end, 20)
+  end
+  ok("the lock is free with that process gone too", not M.locked(lazy_root))
+  said()
+
   -- the REAL second Neovim gives itself its time: a build step that never ends
   write(work .. "/build.lua", [[
 vim.wait(120000, function() return false end, 50)
 ]])
-  local c0111 = release("v0.1.11")
+  local c0112 = release("v0.1.12")
   signals = {}
   M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = 6000, 60000 -- its own time, long before its starter would stop it
   untried()
@@ -1135,7 +1163,7 @@ vim.wait(120000, function() return false end, 50)
   eq("a real update whose build step never ends stops itself at its own time: nothing is known of the plugin",
     { r.updated, r.unknown, r.ended, r.unresolved, M.locked(lazy_root) }, { {}, { "plug" }, "signal 9", nil, false })
   ok("long before its starter would have stopped it, and its starter sent no signal", ms < 45000 and #signals == 0, { ms, signals })
-  ok("its checkout is at the release all the same: that is no proof of an update", head() == c0111, { head(), c0111 })
+  ok("its checkout is at the release all the same: that is no proof of an update", head() == c0112, { head(), c0112 })
   said()
   write(work .. "/build.lua", "-- nothing to build\n")
   M._kill = real_kill
