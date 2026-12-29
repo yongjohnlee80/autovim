@@ -42,6 +42,8 @@
 --       started, and a failure after the lock is taken, which gives it back.
 --   [8b] a build step that fails: the plugin is reported as failed, with
 --       the step, not as updated, though its checkout is at the release.
+--   [8c] lazy.nvim's own command raising after the plugins' steps: said as
+--       itself, each plugin still judged by its own steps.
 --   [9] the lock: taken once; a newer lock is not taken away by one who
 --       judged an older one dead; held while its Neovim OR its writer lives (a
 --       REAL second Neovim waits on a lock whose Neovim is dead and whose
@@ -346,7 +348,10 @@ local lazy_root = data .. "/lazy"
 local function head() return sh({ "git", "-C", installed, "rev-parse", "HEAD" }) end
 -- lazy.nvim itself where the update's Neovim looks for it: in the plugins' folder
 sh({ "git", "clone", "-q", "--no-hardlinks", lazy_src, lazy_root .. "/lazy.nvim" })
-sh({ "git", "-C", lazy_root .. "/lazy.nvim", "checkout", "-q", "--detach", sh({ "git", "-C", lazy_src, "rev-parse", "HEAD" }) })
+-- on a branch, as a bootstrap's clone is (`--branch=stable`): lazy.nvim names a checkout's branch in
+-- the lock file it writes, and raises for one it can name none for ([8c])
+local lazy_head = sh({ "git", "-C", lazy_src, "rev-parse", "HEAD" })
+sh({ "git", "-C", lazy_root .. "/lazy.nvim", "checkout", "-q", "-B", "stable", lazy_head })
 
 print("\n[6a] lazy.nvim installs the plugin at the only release there is")
 do
@@ -629,16 +634,16 @@ error("the build step of six fails on purpose")
   eq("that Neovim ended saying a step failed", code, 2)
   local said = M.read_result() or {}
   ok("and said which plugin's, which step, and what the step said",
-    type(said.plug) == "table" and said.plug.step == "plugin.build" and tostring(said.plug.said):find("fails on purpose", 1, true) ~= nil, said)
+    type(said.plug) == "table" and said.plug.step == "build" and tostring(said.plug.said):find("fails on purpose", 1, true) ~= nil, said)
   eq("the checkout is at the release all the same: the build step runs after it", head(), c013)
   eq("the plugin is reported as failed, with the step, and not as updated or kept back",
-    { r.updated, r.kept, r.failed, r.error }, { {}, {}, { "plug (plugin.build)" } })
+    { r.updated, r.kept, r.failed, r.error }, { {}, {}, { "plug (build)" } })
   eq("the lock file says where the checkout is", (vim.json.decode(read(config .. "/lazy-lock.json") or "{}").plug or {}).commit, c013)
   eq("the lock is free, and no plugin was loaded", { M.lock_holder(), read(loaded_mark) }, {})
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
   eq("and it is said, once, as an error", notices,
-    { { "The update failed for: plug (plugin.build). Run :Lazy to see what it said.", vim.log.levels.ERROR } })
+    { { "The update failed for: plug (build). Run :Lazy to see what it said.", vim.log.levels.ERROR } })
   notices = {}
 
   -- the next release's build step ends well: that one is an update
@@ -658,6 +663,46 @@ f:close()
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
   eq("and it is said as an update", notices, { { "Updated at start: plug v0.1.3 → v0.1.4", vim.log.levels.INFO } })
+  notices = {}
+
+  -- [8c] lazy.nvim's own command raises once every plugin's steps are done: its lock file's step
+  -- asserts on a checkout it can name no branch for (here lazy.nvim's own, its HEAD detached and
+  -- its remote's default branch unknown). The plugin is still judged by its own steps.
+  print("\n[8c] lazy.nvim raising after the plugins' steps is said as itself, and each plugin still judged by its own")
+  local lz = lazy_root .. "/lazy.nvim"
+  sh({ "git", "-C", lz, "checkout", "-q", "--detach", lazy_head })
+  pcall(sh, { "git", "-C", lz, "remote", "set-head", "origin", "--delete" })
+  local c015 = commit("eight")
+  sh({ "git", "-C", work, "tag", "-a", "v0.1.5", "-m", "v0.1.5" })
+  sh({ "git", "-C", work, "push", "-q", "origin", "main", "--tags" })
+  M._system = function(c, opts, on_exit)
+    if is_update(c) then
+      return real_system(c, opts, function(res)
+        code = res.code
+        on_exit(res)
+      end)
+    end
+    return real_system(c, opts, on_exit)
+  end
+  code = nil
+  r = M.run({ wanted = first, alone = true })
+  M._system = real_system
+  sh({ "git", "-C", lz, "checkout", "-q", "-B", "stable", lazy_head })
+  local failed_then, raised_then = M.read_result()
+  ok("that Neovim ended saying its command raised, with no plugin's step failed, and kept what was raised",
+    code == 3 and vim.deep_equal(failed_then, {}) and type(raised_then) == "string" and raised_then:find("assertion failed", 1, true) ~= nil,
+    { code = code, failed = failed_then, raised = raised_then, log = read(M.log_file()) })
+  ok("the plugin, whose own steps all ended well, is reported as updated, and what was raised as the update's error",
+    vim.deep_equal({ r.updated, r.kept, r.failed, head() }, { { "plug v0.1.4 → v0.1.5" }, {}, {}, c015 })
+      and type(r.error) == "string" and r.error:match("^lazy%.nvim raised: .*assertion failed") ~= nil, r)
+  eq("the real lock file has its commit", (vim.json.decode(read(config .. "/lazy-lock.json") or "{}").plug or {}).commit, c015)
+  eq("and the lock is free", M.lock_holder(), nil)
+  vim.api.nvim_exec_autocmds("VimEnter", {})
+  vim.wait(1000, function() return #notices > 1 end, 10)
+  ok("both are said: the update, and that it did not end well, with where what it printed is kept",
+    #notices == 2 and vim.deep_equal(notices[1], { "Updated at start: plug v0.1.4 → v0.1.5", vim.log.levels.INFO })
+      and notices[2][2] == vim.log.levels.WARN and notices[2][1]:find("lazy.nvim raised: ", 1, true) ~= nil
+      and notices[2][1]:find(M.log_file(), 1, true) ~= nil, notices)
   notices = {}
 end
 

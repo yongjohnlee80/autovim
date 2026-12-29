@@ -556,8 +556,9 @@ local function keep_log(how, res)
 end
 
 ---What the update's own Neovim said failed: plugin name → `{ step, said }`;
----nil when it left no answer (it was stopped, or did not get that far).
----@return table<string, { step: string, said: string }>?
+---nil when it left no answer (it was stopped, or did not get that far). And
+---what lazy.nvim's command raised, when it did.
+---@return table<string, { step: string, said: string }>?, string?
 function M.read_result()
   local f = io.open(M.result_file(), "r")
   if not f then return nil end
@@ -565,7 +566,7 @@ function M.read_result()
   f:close()
   local ok, r = pcall(vim.json.decode, text)
   if not ok or type(r) ~= "table" or type(r.failed) ~= "table" then return nil end
-  return r.failed
+  return r.failed, type(r.raised) == "string" and r.raised or nil
 end
 
 ---The command that installs names: a headless Neovim of this same program,
@@ -585,9 +586,11 @@ end
 ---What the update's own Neovim does (startup_update_child.lua calls it with
 ---its arguments: the config's folder, the plugins' folder, a scratch folder,
 ---then the names), answering its exit code: 0 when lazy.nvim's update of the
----names ran and none of them reports an error; 2 when one does (a build step
----that failed); 4 when a name is not one of AutoVim's own plugins, and then
----nothing is done.
+---names ran and no step of any of them ended in an error; 2 when one did (a
+---build step that failed), and the result file says whose and which; 3 when
+---none did and lazy.nvim's command itself raised; 4 when a name is not one of
+---AutoVim's own plugins, and then nothing is done; 5 when lazy.nvim could not
+---be asked how the plugins' steps went, or the answer could not be written.
 ---
 ---lazy.nvim is given the cut-down specs of the names and nothing else, is
 ---told to install nothing that is missing, and writes its lock file, its
@@ -621,7 +624,10 @@ function M.child_main(a)
     change_detection = { enabled = false },
     performance = { cache = { enabled = false }, reset_packpath = false, rtp = { reset = false } },
   })
-  vim.cmd("Lazy! update " .. table.concat(names, " "))
+  -- lazy.nvim's command can raise after every plugin's steps are done (its
+  -- own lock file's step asserts on a checkout it cannot name a branch for):
+  -- that is said as itself, and each plugin is still judged by its own steps.
+  local okc, raised = pcall(vim.cmd, "Lazy! update " .. table.concat(names, " "))
   -- What failed, by plugin: the step of lazy.nvim's that ended in an error (a
   -- fetch, a checkout, a build step) and what it said. A plugin's checkout
   -- can be at its new release with its build step failed, so the process's
@@ -644,9 +650,10 @@ function M.child_main(a)
   if not okf then return 5 end -- lazy.nvim could not be asked: nothing is known of any plugin
   local f = io.open(M.result_file(scratch), "w")
   if not f then return 5 end
-  f:write(vim.json.encode({ failed = any and failed or vim.empty_dict() }))
+  f:write(vim.json.encode({ failed = any and failed or vim.empty_dict(), raised = (not okc) and tostring(raised):sub(1, 600) or nil }))
   f:close()
-  return any and 2 or 0
+  if any then return 2 end
+  return okc and 0 or 3
 end
 
 ---Install pending, waiting for it: true when the update's Neovim ended well.
@@ -678,8 +685,11 @@ function M.update(pending, config_dir, lazy_root)
   end
   stop_group(proc.pid) -- nothing it started outlives it
   keep_log(("exit %d"):format(res.code), res)
-  local failed = M.read_result()
+  local failed, raised = M.read_result()
   if res.code == 2 then return false, "a step of the update failed", failed end
+  if res.code == 3 and failed then
+    return false, "lazy.nvim raised: " .. vim.trim((raised or ""):match("[^\n]*") or ""):sub(1, 200), failed
+  end
   if res.code ~= 0 then return false, ("exit %d"):format(res.code), failed end
   if not failed then return false, "it did not say how each plugin's update went" end
   return true, nil, failed
