@@ -45,13 +45,18 @@ do
       "WarningMsg",
       true
     )
-    -- the whole of it, with the lock's file and the way out, once the editor is up
-    vim.api.nvim_create_autocmd("VimEnter", {
-      once = true,
-      callback = function()
-        vim.schedule(function() vim.notify(update.why_no_plugins(report), vim.log.levels.WARN) end)
-      end,
-    })
+    -- For a look that could not tell, the whole of it once the editor is up:
+    -- the lock's file and the way out, which no short line holds (it is
+    -- longer than a line, and is to be read). For the other two the short
+    -- line has said it, and nothing more stops the start.
+    if not own and not another then
+      vim.api.nvim_create_autocmd("VimEnter", {
+        once = true,
+        callback = function()
+          vim.schedule(function() vim.notify(update.why_no_plugins(report), vim.log.levels.WARN) end)
+        end,
+      })
+    end
     return
   end
   -- A start that read the plugin folder on the user's own word, without

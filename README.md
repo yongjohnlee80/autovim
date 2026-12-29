@@ -258,7 +258,11 @@ starts, so a new patch release needs no `:Lazy update`:
   closed or killed meanwhile; the update changes nothing until that keeper
   has said it holds the lock. A program a build step puts in a session of
   its own (a daemon) is outside that, and does not keep later starts
-  waiting. If a second Neovim starts between the check and the update, the
+  waiting. Something an update left running in its own group does, for as
+  long as it runs: end it. The keeper itself is a Neovim
+  (`nvim --headless -l …/startup_update_child.lua keep …`) and ends on an
+  ordinary `kill`, which lets the lock go whatever still runs, so that is
+  for when you are sure nothing of the update still writes. If a second Neovim starts between the check and the update, the
   update is given up for that start.
 - **A Neovim that cannot wait it out starts without plugins**, and says so:
   when you press Ctrl-C during the wait, or the wait runs out (three and a

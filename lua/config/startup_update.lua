@@ -131,6 +131,7 @@ M.KEEPER_POLL_MS = 50 -- how often the lock's keeper asks whether the update's p
 M.KEEPER_GRACE_MS = 3000 -- how long an update's starter waits for the keeper to let go, the group gone
 M.KEEPER_WORD_MS = 10000 -- how long a second Neovim waits for the keeper's word before it ends with nothing done
 M.KEEPER_GONE_MS = 1000 -- how long a second Neovim whose keeper has ended is given to end by itself before it is stopped
+M.ENDED_LOOK_MS = 1000 -- how often, at the most, a group that is still there is read member by member (group_over)
 M.READER_WAIT_MS = 210000 -- how long a start waits for another Neovim's update before it starts without plugins
 M.VERIFY_TIMEOUT_MS = 5000 -- reading the checkouts again after an update
 M.LOCK_FD = 3 -- where the second Neovim finds the lock it is handed
@@ -158,6 +159,34 @@ M._group_gone = function(pgid)
   local ok, _, name = uv.kill(-pgid, 0)
   return ok ~= 0 and name == "ESRCH"
 end
+---The members of process group pgid that the system lists, each with
+---whether it has ended (a process that has ended and that nobody has
+---collected yet: it runs nothing, and is listed until its parent collects
+---it). Nil where that cannot be read: it is read from /proc, on Linux.
+---@param pgid integer
+---@return { pid: integer, ended: boolean }[]?
+M._group_members = function(pgid)
+  if uv.os_uname().sysname ~= "Linux" then return nil end
+  local dir = uv.fs_scandir("/proc")
+  if not dir then return nil end
+  local members = {}
+  while true do
+    local name = uv.fs_scandir_next(dir)
+    if not name then break end
+    if name:match("^%d+$") then
+      local f = io.open("/proc/" .. name .. "/stat", "r")
+      local text = f and f:read("*a") or ""
+      if f then f:close() end
+      -- "pid (name) state parent group ...": a name may hold anything, a ")" too, so the fields are
+      -- read after the last one
+      local state, group = text:match("^.*%)%s+(%S)%s+%-?%d+%s+(%-?%d+)")
+      if state and tonumber(group) == pgid then
+        members[#members + 1] = { pid = tonumber(name), ended = state == "Z" or state == "X" }
+      end
+    end
+  end
+  return members
+end
 ---Start the lock's keeper (update): a seam of its own, apart from _spawn.
 M._spawn_keeper = function(path, opts, on_exit) return uv.spawn(path, opts, on_exit) end
 ---A pipe, as two descriptors (`read`, `write`): the keeper's word goes through it.
@@ -166,6 +195,38 @@ M._pipe = function() return uv.pipe() end
 M._fstat = function(fd) return uv.fs_fstat(fd) end
 
 local function now_ms() return uv.hrtime() / 1e6 end
+
+local looked = {} ---@type table<integer, number>  when each group's members were last read
+
+---Whether nothing of process group pgid can run any more: the group is
+---gone (_group_gone), or every member the system still lists has ended and
+---only waits to be collected. The second is for where nobody collects: in
+---a container whose first process is no init, a second Neovim whose
+---starter has died stays listed for ever once it has ended, its group
+---with it, and a keeper that waited for the group to be gone would hold
+---the lock until the container is started again.
+---
+---A group is read member by member at most once in ENDED_LOOK_MS (it is
+---every process of the system that is read), and "all ended" is believed
+---only when two readings in a row say so: one reading can miss a process
+---born while it was made. A group with no member listed, though the system
+---says it is there, has shown nothing, and counts as still there.
+---@param pgid integer
+---@return boolean
+function M.group_over(pgid)
+  if M._group_gone(pgid) then return true end
+  local now = now_ms()
+  if looked[pgid] and now - looked[pgid] < M.ENDED_LOOK_MS then return false end
+  looked[pgid] = now
+  for _ = 1, 2 do
+    local members = M._group_members(pgid)
+    if not members or #members == 0 then return false end
+    for _, m in ipairs(members) do
+      if not m.ended then return false end
+    end
+  end
+  return true
+end
 
 ---The environment git is run in: as lazy.nvim runs it, so a remote that would
 ---ask for a password or a passphrase fails instead of asking.
@@ -1538,8 +1599,8 @@ function M.update(pending, config_dir, lazy_root)
   local left ---@type integer?
   if not unstopped then
     local bound = math.max(M.GROUP_GRACE_MS, began + M.UPDATE_TIMEOUT_MS + M.STOP_GRACE_MS - now_ms())
-    M._wait(math.floor(bound), function() return M._group_gone(pid) end, 50)
-    if not M._group_gone(pid) then left = pid end
+    local over = M._wait(math.floor(bound), function() return M.group_over(pid) end, 50)
+    if not over and not M._group_gone(pid) then left = pid end
     -- with the group gone the keeper lets go at its next look: a moment, waited for, so that the
     -- lock is free when this is over
     if not left and keeper.handle then M._wait(M.KEEPER_GRACE_MS, function() return keeper.ended end, 20) end
@@ -1578,9 +1639,12 @@ end
 ---the lock's file, a process group's id): it holds the lock it was handed,
 ---as the second Neovim does and by the same check, says so on WORD_FD
 ---(the group's leader begins nothing before it has read that), and ends,
----letting go, when that group is known to be gone. It sends no signal,
----starts nothing, and has no time limit: for as long as a member of the
----group lives, what an update started may be writing. It answers 0; 7 when
+---letting go, when nothing of that group can run any more (group_over:
+---the group is gone, or all that is left of it has ended and was not
+---collected). It sends no signal, starts nothing, and has no time limit:
+---for as long as a member of the group lives, what an update started may
+---be writing. It can be ended from outside (SIGTERM), as any Neovim: that
+---lets the lock go whatever still runs. It answers 0; 7 when
 ---it was not handed the lock, and then it has said nothing; 4 for
 ---arguments that are none.
 ---@param a string[]
@@ -1596,8 +1660,11 @@ function M.keeper_main(a)
     pcall(uv.fs_write, M.WORD_FD, keepers_word(pgid), -1)
     pcall(uv.fs_close, M.WORD_FD)
   end
-  while not M._group_gone(pgid) do
-    uv.sleep(M.KEEPER_POLL_MS)
+  -- It waits with the loop running (and not asleep in the system): a
+  -- signal sent to end it (SIGTERM, at a logout or by hand) is then taken,
+  -- and ends it as it ends any Neovim.
+  while not M.group_over(pgid) do
+    vim.wait(M.KEEPER_POLL_MS, function() return false end, M.KEEPER_POLL_MS)
   end
   return 0
 end
@@ -1881,8 +1948,8 @@ function M.why_no_plugins(report)
     return "AutoVim started without plugins: " .. why .. ", and may be writing the plugin folder. Start again when it is done; " .. M.log_file()
       .. " has what the update printed."
   end
-  return "AutoVim started without plugins: " .. why .. ". An update may be running, or the lock's file may be one this user cannot use: "
-    .. lock .. ". Do not remove that file: an update that is running holds its lock through it, and a start would then read under it."
+  return "AutoVim started without plugins: " .. why .. ". An update may be running, or the lock's file may be one this user cannot use"
+    .. (why:find(lock, 1, true) and "" or (": " .. lock)) .. ". Do not remove that file: an update that is running holds its lock through it, and a start would then read under it."
     .. " If this does not pass, see that you may read the file. And once no Neovim of yours is running at all (an update and its lock's keeper are Neovims too),"
     .. " one start with AUTOVIM_READ_ON_UNKNOWN_LOCK=1 has plugins all the same: it reads a folder that an update may be changing, if one is running after all."
 end
