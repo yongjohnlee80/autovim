@@ -203,26 +203,35 @@ end
 
 -- ── which plugins ─────────────────────────────────────────────────────────
 
----Collect the plugins of a spec tree into out, by name.
+---Collect the plugins of what a spec file returned into out, by name. A
+---plugin's spec is a table whose first item is `owner/repository`; a list of
+---specs is a table of such tables; and a spec's `dependencies` and `specs`
+---hold more of them. Nothing else of a spec is looked into: its `keys`, for
+---one, are tables that begin with a string too (`{ "<leader>/", … }`).
 local function collect(node, out)
   if type(node) ~= "table" then return end
-  if type(node[1]) == "string" and node[1]:find("/", 1, true) then
-    local name = node.name or node[1]:match("([^/]+)$")
-    local p = out[name] or { name = name }
-    p.repo = node[1]
-    for _, k in ipairs({ "version", "dir", "dev", "commit", "tag", "enabled", "build" }) do
-      if node[k] ~= nil then p[k] = node[k] end
+  if type(node[1]) ~= "string" then
+    for _, v in ipairs(node) do
+      collect(v, out)
     end
-    p.deps = p.deps or {}
-    for _, d in ipairs(type(node.dependencies) == "table" and node.dependencies or { node.dependencies }) do
-      local dep = type(d) == "table" and (d.name or d[1]) or d
-      if type(dep) == "string" then p.deps[#p.deps + 1] = dep:match("([^/]+)$") end
-    end
-    out[name] = p
+    return
   end
-  for _, v in pairs(node) do
-    if type(v) == "table" then collect(v, out) end
+  local name = node[1]:match("^[%w%._%-]+/([%w%._%-]+)$")
+  if not name then return end -- no plugin's spec
+  name = type(node.name) == "string" and node.name or name
+  local p = out[name] or { name = name }
+  p.repo = node[1]
+  for _, k in ipairs({ "version", "dir", "dev", "commit", "tag", "enabled", "build" }) do
+    if node[k] ~= nil then p[k] = node[k] end
   end
+  p.deps = p.deps or {}
+  for _, d in ipairs(type(node.dependencies) == "table" and node.dependencies or { node.dependencies }) do
+    local dep = type(d) == "table" and (d.name or d[1]) or d
+    if type(dep) == "string" then p.deps[#p.deps + 1] = dep:match("([^/]+)$") end
+    collect(d, out)
+  end
+  out[name] = p
+  collect(node.specs, out)
 end
 
 ---Whether a build step would load its plugin: a `:command` (lazy.nvim loads

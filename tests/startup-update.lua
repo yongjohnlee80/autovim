@@ -178,9 +178,12 @@ local cfg, cfg2 = sandbox .. "/cfg", sandbox .. "/cfg2"
 local mark = sandbox .. "/ran-a-spec-that-is-not-run"
 local stock = {
   ["a.lua"] = [[return {
-  { "own/alpha", version = "^0.1.0" },
+  -- a spec's keys are tables that begin with a string too, some with a slash in it: no plugins
+  { "own/alpha", version = "^0.1.0", keys = { { "<leader>/", "<cmd>A<cr>" }, { "own/keyish", "<cmd>B<cr>", version = "^7.0.0" } } },
   { "own/beta.nvim", name = "beta", version = "^1.2.0", dependencies = { "own/alpha" } },
   { "own/gamma", version = "^0.3.0" },
+  -- a plugin given as another's dependency, with its own spec there, and one under `specs`
+  { "x/host", dependencies = { { "own/nested", version = "^2.0.0" } }, specs = { { "own/inspecs", version = "^3.0.0" } } },
 }]],
   ["b.lua"] = ([[io.open(%q, "a"):close()
 return { { "x/unpinned" } }]]):format(mark),
@@ -214,22 +217,26 @@ write(cfg .. "/lua/custom/plugins/fork.lua", ([[io.open(%q, "a"):close()
 return { { "someone/shbuild", dir = "/x" } }]]):format(mark))
 write(cfg .. "/lua/custom/plugins/other.lua", ([[io.open(%q, "a"):close()
 return { { "x/another", version = "^9.9.9" } }]]):format(mark))
-eq("stock specs alone: a caret pin, with no local folder, commit, tag or loading build step", M.pinned(cfg2), {
+eq("stock specs alone: a caret pin, with no local folder, commit, tag or loading build step; a spec's keys are no plugins", M.pinned(cfg2), {
   { name = "alpha", repo = "own/alpha", version = "^0.1.0" },
   { name = "beta", repo = "own/beta.nvim", version = "^1.2.0" },
   { name = "gamma", repo = "own/gamma", version = "^0.3.0" },
+  { name = "inspecs", repo = "own/inspecs", version = "^3.0.0" },
   { name = "luabuild", repo = "own/luabuild", version = "^0.1.0" },
+  { name = "nested", repo = "own/nested", version = "^2.0.0" },
   { name = "shbuild", repo = "own/shbuild", version = "^0.1.0" },
 })
 eq("a plugin a custom spec names is left alone, whatever the spec says of it", M.pinned(cfg), {
   { name = "gamma", repo = "own/gamma", version = "^0.3.0" },
+  { name = "inspecs", repo = "own/inspecs", version = "^3.0.0" },
   { name = "luabuild", repo = "own/luabuild", version = "^0.1.0" },
+  { name = "nested", repo = "own/nested", version = "^2.0.0" },
 })
 ok("no custom spec file was run, and no stock one without a pin", uv.fs_stat(mark) == nil)
 -- what the update's own Neovim must not load: every pinned plugin but one with a build step, and
 -- what that one depends on (alpha and gamma, for luabuild)
-eq("never loaded there: a pinned plugin that no build step needs", M.never_loaded(cfg2), { "beta" })
-eq("and none when every pinned plugin is one a build step needs", M.never_loaded(cfg), {})
+eq("never loaded there: the pinned plugins that no build step needs", M.never_loaded(cfg2), { "beta", "inspecs", "nested" })
+eq("and with alpha, beta and shbuild the user's own: what is left that no build step needs", M.never_loaded(cfg), { "inspecs", "nested" })
 do
   local real = M.pinned(root)
   local names, carets = {}, true
