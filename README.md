@@ -210,6 +210,32 @@ the second run is the v0.3.14 script, which then hard-resets `.git/`
 to match origin. After that single bootstrap, future updates are
 single-shot.
 
+### Plugin releases at startup
+
+AutoVim's own plugins are the ones a spec pins with a caret (`version =
+"^0.4.0"`): auto-core, auto-agents, auto-finder, auto-run, AutoDoc, autodb,
+worktree and remote-sync. They are updated inside their pins when Neovim
+starts, so a new patch release needs no `:Lazy update`:
+
+- **Only the first Neovim checks.** With another Neovim open, nothing is
+  checked and nothing changes: every Neovim shares one plugin folder, and
+  new files under a running session would mix old code with new. To take a
+  release, close them all and start again.
+- **Only a session opened on a folder or on nothing** (`nvim`, `nvim .`),
+  with a UI. `nvim file`, a commit message and a headless run skip it.
+- **It costs about a second at that start:** one round trip to each
+  plugin's remote, all at once, 2.5 seconds at most. Offline, it gives up
+  and says nothing.
+- **It never crosses a pin.** `^0.4.0` takes `v0.4.x` and never `v0.5.0`.
+  The update is lazy.nvim's own (`:Lazy update <names>` in a headless
+  Neovim), so a plugin's build step runs and `lazy-lock.json` is rewritten,
+  as with an update by hand.
+- A plugin whose spec names a local folder (`dir`, `dev`), a `commit` or a
+  `tag` is left alone, a spec under `lua/custom/plugins/` included.
+
+`AUTOVIM_NO_STARTUP_UPDATE=1` in the environment turns it off, and
+`:lua =vim.g.autovim_startup_update` shows what the last start did.
+
 ### Uninstalling
 
 `uninstall.sh` removes AutoVim **and** Neovim. It is deliberately loud about

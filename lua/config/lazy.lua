@@ -14,6 +14,16 @@ if not (vim.uv or vim.loop).fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
+-- AutoVim's own plugins, updated inside their pins before anything is loaded:
+-- only in the first Neovim, and only when it is opened on a folder or on
+-- nothing (see config.startup_update; AUTOVIM_NO_STARTUP_UPDATE=1 turns it
+-- off). It never stops a start: what it did, or why not, is kept in
+-- vim.g.autovim_startup_update.
+do
+  local ok, report = pcall(function() return require("config.startup_update").run() end)
+  vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
+end
+
 -- User-owned plugin overrides (NvChad-style). When the user has
 -- placed any spec files under `lua/custom/plugins/`, lazy.nvim
 -- imports them AFTER the stock specs above, so its by-name spec
