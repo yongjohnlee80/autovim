@@ -174,8 +174,15 @@ end
 ---@return { name: string, pid: integer?, at: integer?, writer: integer?, text: string }?
 local function read_lock()
   local dir = M.lock_dir()
-  local okd, names = pcall(vim.fn.readdir, dir)
-  if not okd then return nil end
+  local names = {}
+  local scan = uv.fs_scandir(dir) -- nil, and no message, when there is no such folder
+  if not scan then return nil end
+  while true do
+    local name = uv.fs_scandir_next(scan)
+    if not name then break end
+    names[#names + 1] = name
+  end
+  table.sort(names)
   for _, name in ipairs(names) do
     if name:match("^gen%.%d+%.%d+%.%d+$") then
       local f = io.open(dir .. "/" .. name, "r")
@@ -532,6 +539,35 @@ end
 ---The folder lazy.nvim's own files are written in by the update's Neovim.
 function M.scratch_dir() return vim.fn.stdpath("state") .. "/autovim/startup-update.d" end
 
+---Where the update's own Neovim writes what failed, by plugin (child_main).
+---@param scratch? string
+function M.result_file(scratch) return (scratch or M.scratch_dir()) .. "/result.json" end
+
+---Where what the update's own Neovim printed is kept, with how it ended, for
+---whoever wants to see why an update was not made. It is that Neovim's
+---scratch folder's neighbour: the scratch folder is emptied at each update.
+function M.log_file() return vim.fn.stdpath("state") .. "/autovim/startup-update.log" end
+
+local function keep_log(how, res)
+  local f = io.open(M.log_file(), "w")
+  if not f then return end
+  f:write(("%s  %s\n--- stdout\n%s\n--- stderr\n%s\n"):format(os.date("!%Y-%m-%dT%H:%M:%SZ"), how, res and res.stdout or "", res and res.stderr or ""))
+  f:close()
+end
+
+---What the update's own Neovim said failed: plugin name → `{ step, said }`;
+---nil when it left no answer (it was stopped, or did not get that far).
+---@return table<string, { step: string, said: string }>?
+function M.read_result()
+  local f = io.open(M.result_file(), "r")
+  if not f then return nil end
+  local text = f:read("*a")
+  f:close()
+  local ok, r = pcall(vim.json.decode, text)
+  if not ok or type(r) ~= "table" or type(r.failed) ~= "table" then return nil end
+  return r.failed
+end
+
 ---The command that installs names: a headless Neovim of this same program,
 ---started `--clean` (no init.lua, no user folder on its runtimepath) to run
 ---the child script alone, told where the config and the plugins are, where
@@ -586,15 +622,31 @@ function M.child_main(a)
     performance = { cache = { enabled = false }, reset_packpath = false, rtp = { reset = false } },
   })
   vim.cmd("Lazy! update " .. table.concat(names, " "))
-  local ok, failed = pcall(function()
-    local Config, Plugin = require("lazy.core.config"), require("lazy.core.plugin")
+  -- What failed, by plugin: the step of lazy.nvim's that ended in an error (a
+  -- fetch, a checkout, a build step) and what it said. A plugin's checkout
+  -- can be at its new release with its build step failed, so the process's
+  -- end and the checkout alone do not say an update was made.
+  local failed, any = {}, false
+  local okf = pcall(function()
+    local Config = require("lazy.core.config")
     for _, name in ipairs(names) do
       local p = Config.plugins[name]
-      if p and Plugin.has_errors(p) then return true end
+      for _, task in ipairs(p and p._ and p._.tasks or {}) do
+        if task:has_errors() then
+          local oko, said = pcall(function() return task:output(vim.log.levels.ERROR) end)
+          failed[name] = { step = tostring(task.name), said = (oko and type(said) == "string") and said:sub(1, 400) or "" }
+          any = true
+          break
+        end
+      end
     end
-    return false
   end)
-  return (ok and failed) and 2 or 0
+  if not okf then return 5 end -- lazy.nvim could not be asked: nothing is known of any plugin
+  local f = io.open(M.result_file(scratch), "w")
+  if not f then return 5 end
+  f:write(vim.json.encode({ failed = any and failed or vim.empty_dict() }))
+  f:close()
+  return any and 2 or 0
 end
 
 ---Install pending, waiting for it: true when the update's Neovim ended well.
@@ -612,6 +664,7 @@ function M.update(pending, config_dir, lazy_root)
     names[#names + 1] = p.name
   end
   local res
+  os.remove(M.result_file()) -- an answer is this update's, or there is none
   local proc = M._system(M.update_command(config_dir, lazy_root, names), { text = true, detach = true }, function(r) res = r end)
   M.set_writer(proc.pid)
   local done = vim.wait(M.UPDATE_TIMEOUT_MS, function() return res ~= nil end, 50)
@@ -620,12 +673,16 @@ function M.update(pending, config_dir, lazy_root)
     pcall(function() proc:kill(9) end)
     vim.wait(5000, function() return res ~= nil end, 50)
     stop_group(proc.pid)
+    keep_log("stopped: it did not end in time", res)
     return false, "it did not end in time and was stopped"
   end
   stop_group(proc.pid) -- nothing it started outlives it
-  if res.code == 2 then return false, "a step of the update failed" end
-  if res.code ~= 0 then return false, ("exit %d"):format(res.code) end
-  return true
+  keep_log(("exit %d"):format(res.code), res)
+  local failed = M.read_result()
+  if res.code == 2 then return false, "a step of the update failed", failed end
+  if res.code ~= 0 then return false, ("exit %d"):format(res.code), failed end
+  if not failed then return false, "it did not say how each plugin's update went" end
+  return true, nil, failed
 end
 
 ---Write the new commit of each updated plugin into lazy.nvim's lock file, in
@@ -665,16 +722,19 @@ function M.merge_lock(lockfile, commits)
 end
 
 ---What `run` did, said once the start is over, through whatever shows notices by then.
-local function say_later(done, kept, err)
+local function say_later(done, kept, err, broken)
   local function say()
     if #done > 0 then M._notify("Updated at start: " .. table.concat(done, ", "), vim.log.levels.INFO) end
+    if broken and #broken > 0 then
+      M._notify("The update failed for: " .. table.concat(broken, ", ") .. ". Run :Lazy to see what it said.", vim.log.levels.ERROR)
+    end
     if #kept > 0 then
       M._notify(
         "Not updated: " .. table.concat(kept, ", ") .. (err and (" (" .. err .. ")") or "") .. ". Run :Lazy update to see why.",
         vim.log.levels.WARN
       )
     elseif err then
-      M._notify("The update did not end well (" .. err .. "). Run :Lazy to see the plugins.", vim.log.levels.WARN)
+      M._notify("The update did not end well (" .. err .. "). Run :Lazy to see the plugins; what it printed is in " .. M.log_file(), vim.log.levels.WARN)
     end
   end
   if vim.v.vim_did_enter == 1 then
@@ -742,24 +802,34 @@ function M.run(o)
     vim.api.nvim_echo({ { "AutoVim: updating " .. table.concat(parts, ", ") .. " …" } }, false, {})
     pcall(vim.cmd, "redraw")
 
-    local made, why_not = M.update(pending, config_dir, lazy_root)
+    local made, why_not, failed = M.update(pending, config_dir, lazy_root)
+    failed = failed or {}
     local jobs = {}
     for _, p in ipairs(pending) do
       jobs[p.name] = { "git", "-C", lazy_root .. "/" .. p.name, "rev-parse", "HEAD" }
     end
     local heads = ask_all(jobs, now_ms() + M.VERIFY_TIMEOUT_MS)
-    local done, kept, commits = {}, {}, {}
+    -- Each plugin by itself: updated when its checkout is at the release AND
+    -- no step of its update failed; failed when a step did (its checkout may
+    -- be at the release all the same: a build step runs after it); kept back
+    -- otherwise. The lock file says where a checkout is, whichever it was.
+    local done, kept, broken, commits = {}, {}, {}, {}
     for _, p in ipairs(pending) do
-      if heads[p.name] == p.commit then
+      local at_release = heads[p.name] == p.commit
+      if at_release then commits[p.name] = p.commit end
+      if failed[p.name] then
+        broken[#broken + 1] = ("%s (%s)"):format(p.name, tostring(failed[p.name].step))
+      elseif at_release then
         done[#done + 1] = ("%s %s → %s"):format(p.name, p.from, p.to)
-        commits[p.name] = p.commit
       else
         kept[#kept + 1] = p.name
       end
     end
     M.merge_lock(config_dir .. "/lazy-lock.json", commits)
-    report.updated, report.kept, report.error = done, kept, (not made) and why_not or nil
-    say_later(done, kept, report.error)
+    report.updated, report.kept, report.failed = done, kept, broken
+    -- a failure that is told plugin by plugin is not said a second time as the whole update's
+    report.error = (not made and #broken == 0) and why_not or nil
+    say_later(done, kept, report.error, broken)
   end, function(e) return tostring(e) end)
   local h = read_lock()
   if h and mine ~= nil and h.name == mine then stop_group(h.writer) end

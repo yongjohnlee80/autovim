@@ -40,6 +40,8 @@
 --   [8] what goes wrong: a name that is no pinned plugin (the real second
 --       Neovim ends with 4 and does nothing), a second Neovim that cannot be
 --       started, and a failure after the lock is taken, which gives it back.
+--   [8b] a build step that fails: the plugin is reported as failed, with
+--       the step, not as updated, though its checkout is at the release.
 --   [9] the lock: taken once; a newer lock is not taken away by one who
 --       judged an older one dead; held while its Neovim OR its writer lives (a
 --       REAL second Neovim waits on a lock whose Neovim is dead and whose
@@ -132,8 +134,8 @@ local real_child_script = M.child_script
 local me, parent = uv.os_getpid(), uv.os_getppid()
 ---The line of the lock that is there, or nil: the text of its one file.
 local function lock_line()
-  local okd, names = pcall(vim.fn.readdir, M.lock_dir())
-  for _, name in ipairs(okd and names or {}) do
+  local names = there(M.lock_dir()) and vim.fn.readdir(M.lock_dir()) or {}
+  for _, name in ipairs(names) do
     if name:match("^gen%.") and not name:match("%.new$") then return read(M.lock_dir() .. "/" .. name), name end
   end
   return nil
@@ -429,6 +431,11 @@ local notices = {}
 M._notify = function(msg, level) notices[#notices + 1] = { msg, level } end
 local first = { env = {}, uis = 1, args = {} }
 local function is_update(cmd) return cmd[2] == "--clean" and cmd[4] == "-l" end
+---What a stand-in for the update's own Neovim runs to say, as the real one does, that no plugin's
+---update failed.
+local function says_none_failed()
+  return ("mkdir -p %s && printf '{\"failed\":{}}' > %s"):format(vim.fn.shellescape(M.scratch_dir()), vim.fn.shellescape(M.result_file()))
+end
 local updates = 0 -- how many times the update's Neovim was started
 M._system = function(cmd, opts, on_exit)
   if is_update(cmd) then updates = updates + 1 end
@@ -485,7 +492,9 @@ return { { "fake/extra", url = %q, build = ":ExtraBuild", lazy = false } }
   local r = M.run({ wanted = first, alone = true })
   M._system = real_system
   eq("what was pending", r.pending, behind)
-  eq("what was updated, and nothing kept back", { r.updated, r.kept, r.error }, { { "plug v0.1.0 → v0.1.1" }, {} })
+  ok("what was updated, and nothing kept back or failed",
+    vim.deep_equal({ r.updated, r.kept, r.failed, r.error }, { { "plug v0.1.0 → v0.1.1" }, {}, {} }), { r = r, log = read(M.log_file()) })
+  ok("what its Neovim printed is kept, with how it ended", (read(M.log_file()) or ""):match("^%S+  exit 0\n%-%-%- stdout\n") ~= nil, read(M.log_file()))
   eq("the plugin is at v0.1.1's commit, not v0.2.0's", head(), c011)
   eq("when it was started this process held the lock, and it was started as the head of a process group of its own", at_start, { me, true })
   ok("and the lock then named that group as the one that writes",
@@ -527,7 +536,7 @@ do
   M._system = function(cmd, opts, on_exit)
     if is_update(cmd) then -- the update, held back: it ends well and changes nothing
       asked = asked + 1
-      return real_system({ "true" }, opts, on_exit)
+      return real_system({ "sh", "-c", says_none_failed() }, opts, on_exit)
     end
     return real_system(cmd, opts, on_exit)
   end
@@ -585,6 +594,70 @@ do
   eq("and still no plugin was loaded by an update's own Neovim", read(loaded_mark), nil)
   vim.api.nvim_exec_autocmds("VimEnter", {})
   vim.wait(1000, function() return #notices > 0 end, 10)
+  notices = {}
+end
+
+-- ── [8b] a step of one plugin's update that fails ─────────────────────────
+print("\n[8b] a plugin whose build step fails is reported as failed, not as updated")
+do
+  local build_mark = sandbox .. "/build-ran"
+  -- a release whose build step (a build.lua, which lazy.nvim runs without loading the plugin) says
+  -- it ran and then fails
+  write(work .. "/build.lua", ([[
+local f = assert(io.open(%q, "a"))
+f:write("six\n")
+f:close()
+error("the build step of six fails on purpose")
+]]):format(build_mark))
+  local c013 = commit("six")
+  sh({ "git", "-C", work, "tag", "-a", "v0.1.3", "-m", "v0.1.3" })
+  sh({ "git", "-C", work, "push", "-q", "origin", "main", "--tags" })
+  local code
+  M._system = function(c, opts, on_exit)
+    if is_update(c) then
+      return real_system(c, opts, function(res)
+        code = res.code
+        on_exit(res)
+      end)
+    end
+    return real_system(c, opts, on_exit)
+  end
+  local r = M.run({ wanted = first, alone = true })
+  M._system = real_system
+  eq("it was asked for", r.pending, { { name = "plug", from = "v0.1.2", to = "v0.1.3", commit = c013 } })
+  eq("the build step ran, in the update's own Neovim", read(build_mark), "six\n")
+  eq("that Neovim ended saying a step failed", code, 2)
+  local said = M.read_result() or {}
+  ok("and said which plugin's, which step, and what the step said",
+    type(said.plug) == "table" and said.plug.step == "plugin.build" and tostring(said.plug.said):find("fails on purpose", 1, true) ~= nil, said)
+  eq("the checkout is at the release all the same: the build step runs after it", head(), c013)
+  eq("the plugin is reported as failed, with the step, and not as updated or kept back",
+    { r.updated, r.kept, r.failed, r.error }, { {}, {}, { "plug (plugin.build)" } })
+  eq("the lock file says where the checkout is", (vim.json.decode(read(config .. "/lazy-lock.json") or "{}").plug or {}).commit, c013)
+  eq("the lock is free, and no plugin was loaded", { M.lock_holder(), read(loaded_mark) }, {})
+  vim.api.nvim_exec_autocmds("VimEnter", {})
+  vim.wait(1000, function() return #notices > 0 end, 10)
+  eq("and it is said, once, as an error", notices,
+    { { "The update failed for: plug (plugin.build). Run :Lazy to see what it said.", vim.log.levels.ERROR } })
+  notices = {}
+
+  -- the next release's build step ends well: that one is an update
+  write(work .. "/build.lua", ([[
+local f = assert(io.open(%q, "a"))
+f:write("seven\n")
+f:close()
+]]):format(build_mark))
+  local c014 = commit("seven")
+  sh({ "git", "-C", work, "tag", "-a", "v0.1.4", "-m", "v0.1.4" })
+  sh({ "git", "-C", work, "push", "-q", "origin", "main", "--tags" })
+  r = M.run({ wanted = first, alone = true })
+  eq("a build step that ends well: the plugin is reported as updated, and nothing as failed",
+    { r.updated, r.kept, r.failed, r.error, head(), read(build_mark) },
+    { { "plug v0.1.3 → v0.1.4" }, {}, {}, nil, c014, "six\nseven\n" })
+  eq("its Neovim said that nothing failed", M.read_result(), {})
+  vim.api.nvim_exec_autocmds("VimEnter", {})
+  vim.wait(1000, function() return #notices > 0 end, 10)
+  eq("and it is said as an update", notices, { { "Updated at start: plug v0.1.3 → v0.1.4", vim.log.levels.INFO } })
   notices = {}
 end
 
@@ -703,12 +776,26 @@ do
 
   -- a stand-in that ends well and leaves a process of its own behind
   vim.fn.delete(child_file)
-  stand_in("sleep 30 & echo $! > " .. child_file .. "; exit 0")
-  done, err = M.update({ { name = "plug" } }, config, lazy_root)
-  M._system = real_system
+  stand_in("sleep 30 & echo $! > " .. child_file .. "; " .. says_none_failed() .. "; exit 0")
+  local failed
+  done, err, failed = M.update({ { name = "plug" } }, config, lazy_root)
   grandchild = tonumber(vim.trim(read(child_file) or ""))
-  eq("an update that ends well is reported so", { done, err }, { true })
+  eq("an update that ends well, saying no plugin's failed, is reported so", { done, err, failed }, { true, nil, {} })
   ok("and what it left running is stopped before this returns", type(grandchild) == "number" and gone(grandchild), grandchild)
+
+  -- one that ends well and says nothing of its plugins is not taken for an update; nor is what an
+  -- earlier one said taken for its answer
+  stand_in("exit 0")
+  done, err, failed = M.update({ { name = "plug" } }, config, lazy_root)
+  eq("an update that ends well without saying how each plugin's went is not reported as made",
+    { done, err, failed }, { false, "it did not say how each plugin's update went" })
+  -- one that says a plugin's step failed, and ends as the real one does then
+  stand_in(("mkdir -p %s && printf '%s' > %s; exit 2"):format(vim.fn.shellescape(M.scratch_dir()),
+    '{"failed":{"plug":{"step":"git.checkout","said":"no"}}}', vim.fn.shellescape(M.result_file())))
+  done, err, failed = M.update({ { name = "plug" } }, config, lazy_root)
+  M._system = real_system
+  eq("an update that says a plugin's step failed is reported as not made, with what it said",
+    { done, err, failed }, { false, "a step of the update failed", { plug = { step = "git.checkout", said = "no" } } })
   M.unlock()
 end
 
