@@ -661,11 +661,14 @@ do
     { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "/cfg", "/lazy", M.scratch_dir(),
       "/lazy.autovim-update.lock", tostring(me), tostring(M.UPDATE_TIMEOUT_MS), "a", "b.nvim" })
   -- the user's own layer: a spec file that says when it is run, with a plugin that is not installed
-  -- and whose build step is a command (lazy.nvim loads a plugin to run one)
+  -- and whose build step is a command (lazy.nvim loads a plugin to run one). It comes from a
+  -- repository of its own: an address that ends in the pinned plugin's name would be a mention of it.
+  local extra_remote = sandbox .. "/remotes/extra.git"
+  sh({ "git", "clone", "-q", "--bare", bare, extra_remote })
   write(config .. "/lua/custom/plugins/extra.lua", ([[
 io.open(%q, "a"):close()
 return { { "fake/extra", url = %q, build = ":ExtraBuild", lazy = false } }
-]]):format(custom_mark, bare))
+]]):format(custom_mark, extra_remote))
   -- a project's own spec file, trusted, in a folder above the one the second Neovim works in: it
   -- says when it is read, and would move the plugin's pin to the next line
   write(local_spec, ([[
@@ -1000,7 +1003,7 @@ do
   local rec = type(result) == "table" and result or {}
   eq("the REAL second Neovim, asked to update it, leaves it, and its record says so",
     { how, rec.complete, type(rec.plugins) == "table" and type(rec.plugins.plug) == "table" and rec.plugins.plug.state, rec.lock_file },
-    { "exit 0", true, "left", "unchanged" })
+    { "signal 9", true, "left", "unchanged" }) -- its last act is to stop its own group, itself included
   eq("the checkout is the user's still: its commit, its origin, and its line in the real lock file",
     { head(), sh({ "git", "-C", installed, "config", "--get", "remote.origin.url" }), read(config .. "/lazy-lock.json") }, { mine, fork, lock_before })
   -- put back
