@@ -27,17 +27,19 @@ vim.opt.rtp:prepend(lazypath)
 -- the report says `unresolved`. Loading plugins then would read a folder
 -- that may be changing, so this Neovim starts without any, says so, and
 -- leaves lazy.nvim alone: an editor with no plugins, for this one session.
+-- Why is in vim.g.autovim_startup_update.unresolved.
 do
   local ok, report = pcall(function() return require("config.startup_update").at_start() end)
   vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
   if ok and type(report) == "table" and report.unresolved then
-    vim.api.nvim_echo({
-      {
-        ("AutoVim: a plugin update by another Neovim was not waited out (%s), so this Neovim started WITHOUT plugins. Start it again when the update is done.")
-          :format(tostring(report.unresolved)),
-        "WarningMsg",
-      },
-    }, true, {})
+    -- one short line: a longer one stops the start at "Press ENTER"
+    local own = report.unresolved == "the update could not be stopped"
+    require("config.startup_update").say_now(
+      own and "AutoVim: started WITHOUT plugins: its own update still runs"
+        or "AutoVim: started WITHOUT plugins: another Neovim updates them",
+      "WarningMsg",
+      true
+    )
     return
   end
 end

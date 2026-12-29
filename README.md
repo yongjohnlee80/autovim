@@ -231,7 +231,9 @@ starts, so a new patch release needs no `:Lazy update`:
   The update is lazy.nvim's own (`:Lazy update <names>`), run by a second,
   headless Neovim: a plugin's build step runs, and `lazy-lock.json` gets the
   new commit of each plugin that was updated. That one start waits for the
-  build (autodb's is a Go build), three minutes at most.
+  build (autodb's is a Go build), three minutes at most, and says on the
+  last screen line what it is updating. Ctrl-C stops the update: it is tried
+  again at the next start.
 - **That second Neovim runs nothing of yours.** It is started `--clean`: no
   `init.lua`, no file under `lua/custom/`, no project's own `.lazy.lua`. It
   is given only the plugins being updated, loads none of them, and installs
@@ -261,10 +263,18 @@ starts, so a new patch release needs no `:Lazy update`:
   under `lua/custom/plugins/` mentions, in whatever way (a comment is
   enough): your own spec for a plugin means you look after it. A custom
   spec that puts a plugin's name together at run time is not seen.
+- **A fork is never updated, whatever the spec files say.** A checkout whose
+  `origin` is not the address the stock spec gives (lazy.nvim's default,
+  `https://github.com/<owner>/<name>.git`, or the spec's `url`) is left
+  alone: lazy.nvim's update would delete it and clone the stock plugin in
+  its place. The same repository under another address (`git@github.com:…`)
+  counts as another, as it does to lazy.nvim.
 
 `AUTOVIM_NO_STARTUP_UPDATE=1` in the environment turns it off, and
 `:lua =vim.g.autovim_startup_update` shows what the last start did. It needs
-a Neovim built with LuaJIT (the usual one): another makes no update.
+a Neovim built with LuaJIT (the usual one), and a file system that gives
+file locks: where either is missing no update is made, no start waits, and
+that report says why.
 
 ### Uninstalling
 
