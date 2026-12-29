@@ -20,9 +20,26 @@ vim.opt.rtp:prepend(lazypath)
 -- off). Every start first waits for an update another Neovim is making. It
 -- never stops a start: what it did, or why not, is kept in
 -- vim.g.autovim_startup_update.
+--
+-- One case starts differently. When another Neovim is still writing the
+-- plugin folder and this one could not wait it out (the wait was interrupted
+-- with Ctrl-C, or ran out, or this start's own update could not be stopped),
+-- the report says `unresolved`. Loading plugins then would read a folder
+-- that may be changing, so this Neovim starts without any, says so, and
+-- leaves lazy.nvim alone: an editor with no plugins, for this one session.
 do
   local ok, report = pcall(function() return require("config.startup_update").at_start() end)
   vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
+  if ok and type(report) == "table" and report.unresolved then
+    vim.api.nvim_echo({
+      {
+        ("AutoVim: a plugin update by another Neovim was not waited out (%s), so this Neovim started WITHOUT plugins. Start it again when the update is done.")
+          :format(tostring(report.unresolved)),
+        "WarningMsg",
+      },
+    }, true, {})
+    return
+  end
 end
 
 -- User-owned plugin overrides (NvChad-style). When the user has

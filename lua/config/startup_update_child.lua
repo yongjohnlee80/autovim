@@ -1,6 +1,8 @@
 -- The whole program of the headless Neovim that installs a plugin update at
 -- startup (config.startup_update starts it with `nvim --clean --headless -l
--- <this file> <config folder> <plugin folder> <scratch folder> <names…>`).
+-- <this file> <config folder> <plugin folder> <scratch folder> <lock file>
+-- <its starter's pid> <its time in ms> <names…>`, the lock it holds in this
+-- process's hand as descriptor 3).
 --
 -- It is no init.lua and loads none: `--clean` keeps the user's folders off
 -- the runtimepath, so the module is found from this file's own place.

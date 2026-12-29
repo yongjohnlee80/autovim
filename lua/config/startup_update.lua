@@ -27,69 +27,86 @@
 --      headless Neovim installs it with lazy.nvim's own `:Lazy update`: its
 --      fetch, its checkout and the plugin's build step. Then this Neovim goes
 --      on to load the plugins it finds.
---   5. Each plugin is judged by itself: updated when its checkout is at the
---      release and no step of lazy.nvim's ended in an error for it; failed
---      when one did (a build step, say), and that is said as an error; kept
---      back otherwise. What the second Neovim printed is kept (log_file).
+--   5. Each plugin is judged by itself: updated when the second Neovim says
+--      its steps are done and its checkout is at the release; failed when a
+--      step ended in an error (a build step, say), said as an error; kept
+--      back when its steps are done and it is somewhere else; unknown when
+--      there is no word on its steps. What the second Neovim printed is kept
+--      (log_file).
 --
 -- That second Neovim is a small program of its own (child_main, started with
--- `--clean -l`): it reads no init.lua, no custom layer and no spec but the
--- pinned plugins it was told to update, each cut down to where it comes from,
--- its pin and its build step. So nothing of the user's runs there, no plugin
--- is loaded (auto-agents' setup would claim the project's crew scope seconds
--- before this Neovim does), no plugin that is merely missing is installed,
--- and lazy.nvim's own files (its lock file, its state) are written in a
--- scratch folder. The real lock file gets the new commit of each plugin that
--- was updated, in lazy.nvim's own format.
+-- `--clean -l`): it reads no init.lua, no custom layer, no project's own
+-- `.lazy.lua`, and no spec but the pinned plugins it was told to update, each
+-- cut down to where it comes from, its pin and its build step. So nothing of
+-- the user's runs there, no plugin is loaded (auto-agents' setup would claim
+-- the project's crew scope seconds before this Neovim does), no plugin that
+-- is merely missing is installed, and lazy.nvim's own files (its lock file,
+-- its state) are written in a scratch folder. The real lock file gets the
+-- new commit of each plugin, on that plugin's own line and nowhere else.
 --
 -- A plugin folder that is being written is not read:
 --
---   * A lock (lock_dir) is held for as long as the update runs, and EVERY
---     Neovim that starts, whatever it was opened on, waits for it before
---     lazy.nvim loads anything (wait_unlocked).
+--   * The lock is the operating system's (flock), on a file beside the
+--     plugin folder, so every Neovim that shares the folder shares the lock.
+--     It is held by an open file, and given back by the system when the last
+--     process that has that file open ends. Nothing is written down that
+--     could go stale: no pid, no process group, no time.
+--   * The Neovim that updates takes the lock and hands the open file to the
+--     second Neovim it starts, which begins only if it holds it (child_main).
+--     From then on the writer holds the lock for as long as it lives, also
+--     when its starter has died.
 --   * With the lock held, the process list is read a second time. A Neovim
---     that started before the lock was there is running by then, and the
---     update is given up; one that starts after it waits. An update is made
---     only by a Neovim that found no other one under the lock.
---   * The lock names the Neovim that took it AND the process group that
---     writes (the headless Neovim, git, a build step). It is held while
---     either lives: a Neovim that died in the middle leaves the lock to the
---     writer it started. A lock older than an update may run is taken away
---     only after its writer, if it still runs, has been stopped; a process
---     group that merely has the writer's old id is not the writer, and is
---     left alone.
---   * The lock is put in its place whole, by one rename, and each taking of
---     it has a file of its own name: two processes cannot both take it, and
---     one that judged an old lock dead cannot take away a newer one.
---   * Whatever goes wrong after the lock is taken, it is given back, and a
---     writer that was started is stopped first. A process that stood still
---     for longer than a lock lasts, and lost it, writes nothing.
+--     that started before the lock was taken is running by then, and the
+--     update is given up; one that starts after it waits.
+--   * EVERY Neovim that starts, whatever it was opened on, waits for the
+--     lock before lazy.nvim loads anything (wait_unlocked). A wait that is
+--     interrupted, or runs out with the lock still held, has shown nothing:
+--     that Neovim starts WITHOUT plugins and says so (config/lazy.lua),
+--     rather than read a folder that may be changing.
+--   * A second Neovim that does not end in its time stops itself and what it
+--     started; if it does not, the Neovim that started it stops it, by its
+--     own child's pid and at no other time. No signal is sent on a number
+--     read from a file.
+--
+-- How an update went is one record, written by the second Neovim
+-- (read_result): each plugin's steps done or failed, where its checkout is,
+-- what became of the real lock file. A plugin is called updated only on that
+-- record; a checkout at the release with no record is "unknown".
 --
 -- What it costs: one round trip to each plugin's remote at that one start,
 -- about a second in all over SSH. At any other start, one look for the lock.
 --
 -- To turn it off: AUTOVIM_NO_STARTUP_UPDATE=1 in the environment (a start
--- still waits for another Neovim's update to end).
+-- still waits for another Neovim's update to end). A Neovim without LuaJIT's
+-- ffi cannot take the lock, and makes no update.
 --
 -- "AutoVim's own plugins" are the ones a stock spec file (lua/plugins/) pins
 -- with a caret. One is left alone when its spec names a local folder (`dir`,
 -- `dev`), a commit or a tag, is disabled, or has a build step that would
 -- load the plugin (a `:command` or a function); and when any file under
--- lua/custom/plugins/ names it, whatever that file says of it: a custom spec
--- is the user's own word on a plugin, and it is not run here to find out.
+-- lua/custom/plugins/ mentions it, whatever that file says of it and however
+-- it writes it: a custom spec is the user's own word on a plugin, and it is
+-- not run here to find out. A custom file that cannot be read takes out all
+-- of them.
 
 local M = {}
 
 M.CHECK_TIMEOUT_MS = 2500 -- the programs of one look: the process list, git on the checkouts and on the remotes
-M.UPDATE_TIMEOUT_MS = 180000 -- the headless Neovim that installs an update
-M.LOCK_SLACK_MS = 30000 -- how much older than that a lock may be before it is nobody's
+M.UPDATE_TIMEOUT_MS = 180000 -- how long the second Neovim gives itself
+M.STOP_GRACE_MS = 10000 -- how much longer the Neovim that started it waits before it stops it
+M.READER_WAIT_MS = 210000 -- how long a start waits for another Neovim's update before it starts without plugins
 M.VERIFY_TIMEOUT_MS = 5000 -- reading the checkouts again after an update
+M.LOCK_FD = 3 -- where the second Neovim finds the lock it is handed
+
+local uv = vim.uv or vim.loop
 
 -- Seams: the tests give these their own.
 M._system = function(cmd, opts, on_exit) return vim.system(cmd, opts, on_exit) end
 M._notify = function(msg, level) vim.notify(msg, level, { title = "AutoVim" }) end
-
-local uv = vim.uv or vim.loop
+M._wait = function(ms, cond, interval) return vim.wait(ms, cond, interval) end
+M._spawn = function(path, opts, on_exit) return uv.spawn(path, opts, on_exit) end
+M._kill = function(pid, sig) return uv.kill(pid, sig) end
+M._open = function(path, mode) return io.open(path, mode) end
 
 local function now_ms() return uv.hrtime() / 1e6 end
 
@@ -107,6 +124,7 @@ function M.wanted(o)
   o = o or {}
   local env = o.env or vim.env
   if env.AUTOVIM_NO_STARTUP_UPDATE == "1" then return false, "switched off" end
+  if not M.can_lock() then return false, "this Neovim has no file lock" end
   local uis = o.uis or #vim.api.nvim_list_uis()
   if uis == 0 then return false, "no UI" end
   local args = o.args or vim.fn.argv()
@@ -154,196 +172,113 @@ end
 
 -- ── the lock: a plugin folder being written is not read ───────────────────
 
----The lock's folder. A lock is this folder with one file in it, named for
----the one taking of the lock it stands for (`gen.<pid>.<time>.<number>`) and
----holding one line: the pid of the Neovim that took it, when (seconds), and
----the process group that writes for it (0 until one is started).
----
----A lock is put there whole, by one rename of a folder made beside it with
----its file already in it (lock): the rename fails when a lock is there (a
----folder with a file in it) and takes the place of a folder left empty, so
----only one process can do it and a lock is never seen half made. It is taken
----away by removing THAT file by its name and then the folder if it is empty:
----a process that judged an old lock dead cannot take away a newer one, whose
----file has another name, and cannot remove a folder that holds one.
-function M.lock_dir() return vim.fn.stdpath("state") .. "/autovim/startup-update.lock" end
-
-local mine -- the name of the file of the lock this process holds, if it holds one
-
-local function alive(pid) return pid ~= nil and pid > 0 and uv.kill(pid, 0) == 0 end
-local function group_alive(pgid) return pgid ~= nil and pgid > 0 and uv.kill(-pgid, 0) == 0 end
-
----Stop a process group, and wait for it to be gone.
-local function stop_group(pgid)
-  if not group_alive(pgid) then return end
-  pcall(uv.kill, -pgid, "sigkill")
-  vim.wait(5000, function() return not group_alive(pgid) end, 20)
+-- The lock is the operating system's own (flock) on a file beside the plugin
+-- folder. It belongs to an open file, not to a name or a number written
+-- down: the system gives it back when the last process that has that file
+-- open ends, however it ends. So there is nothing to judge stale, no pid or
+-- process group to remember, and no signal to send on an old record.
+--
+-- The Neovim that updates takes it, and hands the open file itself to the
+-- second Neovim it starts (as that one's descriptor LOCK_FD): from its first
+-- instruction the writer holds the very lock its starter holds, and keeps it
+-- if its starter dies. The lock is free when both are gone.
+local ffi_ok, ffi = pcall(require, "ffi")
+if ffi_ok then
+  pcall(ffi.cdef, [[
+    int flock(int fd, int operation);
+    int getpgrp(void);
+  ]])
 end
+local LOCK_SH, LOCK_EX, LOCK_NB = 1, 2, 4 -- the same on Linux and on macOS
 
----Whether the process group a lock names as its writer is still the one that
----was started for it, and not another that was given the same id since. A
----group's id is its first process's pid, and is given to no other process
----while the group has a member: so a group whose first process is gone is the
----one that was started, and one whose first process runs is it when that
----process is the update's own Neovim (it runs startup_update_child.lua).
----@param pgid integer
-local function is_writer(pgid)
-  if not alive(pgid) then return true end
-  local ok, res = pcall(function()
-    return vim.system({ "ps", "-o", "command=", "-p", tostring(pgid) }, { text = true }):wait(2000)
-  end)
-  return ok and res ~= nil and res.code == 0 and (res.stdout or ""):find("startup_update_child.lua", 1, true) ~= nil
-end
-
----What the lock says, or nil when there is none: its file's name, and the
----pid, time and writer of its line. A folder with no lock's file in it is no
----lock (what is left of one taken away): it is cleared.
----@return { name: string, pid: integer?, at: integer?, writer: integer?, text: string }?
-local function read_lock()
-  local dir = M.lock_dir()
-  local names = {}
-  local scan = uv.fs_scandir(dir) -- nil, and no message, when there is no such folder
-  if not scan then return nil end
-  while true do
-    local name = uv.fs_scandir_next(scan)
-    if not name then break end
-    names[#names + 1] = name
-  end
-  table.sort(names)
-  for _, name in ipairs(names) do
-    if name:match("^gen%.%d+%.%d+%.%d+$") then
-      local f = io.open(dir .. "/" .. name, "r")
-      if f then
-        local text = f:read("*a") or ""
-        f:close()
-        local pid, at, writer = text:match("^(%d+) (%d+) (%d+)")
-        return { name = name, pid = tonumber(pid), at = tonumber(at), writer = tonumber(writer), text = text }
-      end
-    end
-  end
-  for _, name in ipairs(names) do -- a line that was being written when its lock was taken away
-    if name:match("^gen%.%d+%.%d+%.%d+%.new$") then os.remove(dir .. "/" .. name) end
-  end
-  uv.fs_rmdir(dir) -- only an empty folder goes: a lock put there meanwhile stays
-  return nil
-end
-
----Take away the lock whose file is `name`, and no other.
----@param name string
-function M._reclaim(name)
-  local dir = M.lock_dir()
-  os.remove(dir .. "/" .. name .. ".new")
-  os.remove(dir .. "/" .. name)
-  uv.fs_rmdir(dir) -- fails, rightly, when a newer lock's file is in it
-end
-
----Who holds the lock: the pid of the Neovim that took it, or, when that one
----is gone and its writer still runs, the writer's group; nil when it is free.
----
----A lock is held while it is fresh and either of the two lives. One whose
----Neovim and writer are both gone is taken away here. So is one older than an
----update may run, but only after its writer, if it still runs, has been
----stopped: a reader is let in when nothing is writing, never before. A
----group that was given the writer's id since (is_writer) is not the writer,
----which is gone then, and is left alone.
----@return integer?
-function M.lock_holder()
-  local h = read_lock()
-  if not h then return nil end
-  local fresh = h.at ~= nil and (os.time() - h.at) * 1000 <= M.UPDATE_TIMEOUT_MS + M.LOCK_SLACK_MS
-  if fresh then
-    if alive(h.pid) then return h.pid end
-    if group_alive(h.writer) then return h.writer end
-  elseif group_alive(h.writer) and is_writer(h.writer) then
-    stop_group(h.writer)
-  end
-  M._reclaim(h.name)
-  return nil
-end
-
----Write a lock's file whole: beside it first, then renamed over it.
-local function write_line(name, pid, at, writer)
-  local path = M.lock_dir() .. "/" .. name
-  local f = io.open(path .. ".new", "w")
-  if not f then return false end
-  f:write(("%d %d %d\n"):format(pid, at, writer))
-  f:close()
-  return uv.fs_rename(path .. ".new", path) == true
-end
-
----Take the lock for this process: true when it is this process's now.
----
----The lock is made beside its place, whole (a folder of this process's own,
----its file in it), and put there by one rename. A rename of a folder onto
----another fails unless that one is empty, so it fails when a lock is there,
----succeeds for one process only, and no other process ever sees a lock's
----folder without its file.
+---@param fd integer
+---@param op integer
 ---@return boolean
-function M.lock()
-  if M.lock_holder() then return false end
-  local dir = M.lock_dir()
-  local parent = vim.fn.fnamemodify(dir, ":h")
-  vim.fn.mkdir(parent, "p")
-  local stamp = math.floor(uv.hrtime() % 1e9)
-  local name = ("gen.%d.%d.%d"):format(uv.os_getpid(), os.time(), stamp)
-  local making = ("%s.making.%d.%d"):format(dir, uv.os_getpid(), stamp)
-  -- what a process that died while making one left behind
-  local scan = uv.fs_scandir(parent)
-  while scan do
-    local n = uv.fs_scandir_next(scan)
-    if not n then break end
-    local old = parent .. "/" .. n
-    local st = n:match("^startup%-update%.lock%.making%.%d+%.%d+$") and uv.fs_stat(old)
-    if st and os.time() - st.mtime.sec > 60 then pcall(vim.fn.delete, old, "rf") end
-  end
-  if not uv.fs_mkdir(making, 448) then return false end -- 0700
-  local f = io.open(making .. "/" .. name, "w")
-  local written = f ~= nil and f:write(("%d %d %d\n"):format(uv.os_getpid(), os.time(), 0)) ~= nil
-  if f then f:close() end
-  if not written or not uv.fs_rename(making, dir) then
-    pcall(vim.fn.delete, making, "rf")
+local function flock(fd, op)
+  if not ffi_ok then return false end
+  local ok, rc = pcall(function() return ffi.C.flock(fd, op) end)
+  return ok and rc == 0
+end
+
+---Whether this Neovim can take the system's file lock at all (it is built
+---with LuaJIT, whose ffi reaches flock). One that cannot makes no update.
+---@return boolean
+function M.can_lock()
+  return ffi_ok and (pcall(function() return ffi.C.flock end))
+end
+
+---The plugin folder every Neovim of this user shares.
+function M.lazy_root() return vim.fn.stdpath("data") .. "/lazy" end
+
+---The lock's file: beside the plugin folder it guards, so every Neovim that
+---shares that folder finds the same file, wherever its own state is kept.
+---It is never removed: a lock is on a file, and a new file would be a new
+---lock.
+---@param lazy_root? string
+function M.lock_file(lazy_root) return (lazy_root or M.lazy_root()) .. ".autovim-update.lock" end
+
+local held ---@type { fd: integer, path: string }?  the lock this process holds
+
+---Take the lock for this process, without waiting: true when it has it.
+---@param lazy_root? string
+---@return boolean
+function M.lock(lazy_root)
+  if held or not M.can_lock() then return false end
+  local path = M.lock_file(lazy_root)
+  local fd = uv.fs_open(path, "a+", 384) -- 0600
+  if not fd then return false end
+  if not flock(fd, LOCK_EX + LOCK_NB) then
+    uv.fs_close(fd)
     return false
   end
-  mine = name
+  held = { fd = fd, path = path }
   return true
 end
 
----Whether the lock is this process's still: it is not once it grew older
----than an update may run and another process took it away.
----@return boolean
-function M.holds()
-  local h = read_lock()
-  return h ~= nil and mine ~= nil and h.name == mine
-end
+---The descriptor of the lock this process holds, for the Neovim it starts.
+---@return integer?
+function M.lock_fd() return held and held.fd or nil end
 
----Say, in a lock this process holds, which process group writes for it.
----@param pgid integer
-function M.set_writer(pgid)
-  local h = read_lock()
-  if not h or h.name ~= mine then return end
-  write_line(h.name, h.pid, h.at or os.time(), pgid)
-end
-
----Give the lock back, if it is this process's.
+---Let go of the lock: this process's hold on it, no more. The file is
+---closed and never unlocked: an unlock would take the lock from a writer
+---that still holds it through the same open file.
 function M.unlock()
-  local h = read_lock()
-  if h and mine ~= nil and h.name == mine then M._reclaim(h.name) end
-  mine = nil
+  if not held then return end
+  uv.fs_close(held.fd)
+  held = nil
 end
 
----Wait while another Neovim's update holds the lock. How long it waited, in
----ms; 0 when the lock was free. It ends when the lock is given back, when
----its Neovim and its writer are both gone, or when the lock is older than an
----update may run and its writer has been stopped (lock_holder).
----@return integer
-function M.wait_unlocked()
-  local h = read_lock()
-  if not h or h.name == mine or not M.lock_holder() then return 0 end
+---Whether another process holds the lock.
+---@param lazy_root? string
+---@return boolean
+function M.locked(lazy_root)
+  local path = M.lock_file(lazy_root)
+  if held and held.path == path then return false end
+  if not M.can_lock() then return false end
+  local fd = uv.fs_open(path, "r", 0)
+  if not fd then return false end -- no such file: nothing was ever locked here
+  local free = flock(fd, LOCK_SH + LOCK_NB)
+  uv.fs_close(fd)
+  return not free
+end
+
+---Wait while another Neovim's update holds the lock: how long it waited
+---(ms, 0 when the lock was free), whether the lock was let go, and if not,
+---why the wait ended ("interrupted", "timed out"). A wait that did not see
+---the lock let go has shown nothing about the plugin folder: its caller
+---must not go on to read it (before_lazy says so, and config/lazy.lua then
+---starts without plugins).
+---@param lazy_root? string
+---@return integer waited_ms, boolean let_go, string? why
+function M.wait_unlocked(lazy_root)
+  if not M.locked(lazy_root) then return 0, true end
   local t0 = now_ms()
-  vim.api.nvim_echo({ { "AutoVim: another Neovim is installing a plugin update; waiting for it …" } }, false, {})
+  vim.api.nvim_echo({ { "AutoVim: another Neovim is installing a plugin update; waiting for it (Ctrl-C starts without plugins) …" } }, false, {})
   pcall(vim.cmd, "redraw")
-  vim.wait(M.UPDATE_TIMEOUT_MS + 2 * M.LOCK_SLACK_MS, function() return M.lock_holder() == nil end, 100)
-  return math.max(1, math.floor(now_ms() - t0))
+  local ok, why = M._wait(M.READER_WAIT_MS, function() return not M.locked(lazy_root) end, 100)
+  local waited = math.max(1, math.floor(now_ms() - t0))
+  if ok then return waited, true end
+  return waited, false, why == -2 and "interrupted" or "timed out"
 end
 
 -- ── which plugins ─────────────────────────────────────────────────────────
@@ -410,25 +345,30 @@ end
 
 ---AutoVim's own plugins: the ones a stock spec file pins with a caret, each
 ---as its spec has it (name, repo, version, and build, url, branch and
----submodules where it says them), sorted by name. No file under
----lua/custom/plugins/ is run: one that names a plugin, by its repository or
----by its name in quotes, takes that plugin out, whatever it says of it.
+---submodules where it says them), sorted by name.
+---
+---No file under lua/custom/plugins/ is run. One that mentions a plugin takes
+---it out, whatever it says of it and however it writes it: its repository
+---(`owner/name`) anywhere in the file's text, or its name as a word of its
+---own, in quotes of any kind, in long brackets, in a comment. That takes out
+---more than it must (a comment is enough), which is the safe side. A custom
+---file that cannot be read takes out every plugin: what it says is not
+---known. What this cannot see is a name a custom file computes
+---(`"owner/" .. x`): such a spec is not seen as the user's.
 ---@param config_dir string
----@return table[]
+---@return table[] pinned, string? why_none
 function M.pinned(config_dir)
   local found = M._stock(config_dir)
   local custom = {}
-  for _, f in ipairs(vim.fn.glob(config_dir .. "/lua/custom/plugins/*.lua", false, true)) do
+  for _, f in ipairs(vim.fn.glob(config_dir .. "/lua/custom/plugins/**/*.lua", false, true)) do
     local okr, lines = pcall(vim.fn.readfile, f)
-    if okr then custom[#custom + 1] = table.concat(lines, "\n") end
+    if not okr then return {}, "a custom spec file could not be read: " .. f end
+    custom[#custom + 1] = table.concat(lines, "\n")
   end
   local function named_by_the_user(p)
+    local word = "%f[%w_%.%-]" .. vim.pesc(p.name) .. "%f[^%w_%.%-]"
     for _, text in ipairs(custom) do
-      for _, q in ipairs({ '"', "'" }) do
-        if text:find(q .. p.repo .. q, 1, true) or text:find(q .. p.name .. q, 1, true) or text:find("/" .. p.name .. q, 1, true) then
-          return true
-        end
-      end
+      if text:find(p.repo, 1, true) or text:find(word) then return true end
     end
     return false
   end
@@ -600,7 +540,7 @@ end
 ---The folder lazy.nvim's own files are written in by the update's Neovim.
 function M.scratch_dir() return vim.fn.stdpath("state") .. "/autovim/startup-update.d" end
 
----Where the update's own Neovim writes what failed, by plugin (child_main).
+---Where the update's own Neovim writes how each plugin's update went.
 ---@param scratch? string
 function M.result_file(scratch) return (scratch or M.scratch_dir()) .. "/result.json" end
 
@@ -609,71 +549,218 @@ function M.result_file(scratch) return (scratch or M.scratch_dir()) .. "/result.
 ---scratch folder's neighbour: the scratch folder is emptied at each update.
 function M.log_file() return vim.fn.stdpath("state") .. "/autovim/startup-update.log" end
 
-local function keep_log(how, res)
+local function keep_log(how, out, err)
   local f = io.open(M.log_file(), "w")
   if not f then return end
-  f:write(("%s  %s\n--- stdout\n%s\n--- stderr\n%s\n"):format(os.date("!%Y-%m-%dT%H:%M:%SZ"), how, res and res.stdout or "", res and res.stderr or ""))
+  f:write(("%s  %s\n--- stdout\n%s\n--- stderr\n%s\n"):format(os.date("!%Y-%m-%dT%H:%M:%SZ"), how, out or "", err or ""))
   f:close()
 end
 
----What the update's own Neovim said failed: plugin name → `{ step, said }`;
----nil when it left no answer (it was stopped, or did not get that far). And
----what lazy.nvim's command raised, when it did.
----@return table<string, { step: string, said: string }>?, string?
+---How an update went, as its own Neovim wrote it, or nil when it left no
+---word (it was stopped, or never got that far). This table is the one
+---record of an update's outcome, for that Neovim and for this one:
+---
+---  complete   true once every plugin's steps were read and the real lock
+---             file was dealt with; anything else is not an outcome
+---  plugins    by name: `state` "done" or "failed" (with the `step` of
+---             lazy.nvim's that ended in an error and what it `said`), and
+---             the `head` its checkout is at
+---  raised     what lazy.nvim's own command raised, when it did
+---  lock_file  what became of the real lazy-lock.json (merge_lock's answer)
+---  exit       the code that Neovim ended its work with (child_main)
+---  why        for one that is not complete: why not
+---@return table?
 function M.read_result()
   local f = io.open(M.result_file(), "r")
   if not f then return nil end
   local text = f:read("*a")
   f:close()
   local ok, r = pcall(vim.json.decode, text)
-  if not ok or type(r) ~= "table" or type(r.failed) ~= "table" then return nil end
-  return r.failed, type(r.raised) == "string" and r.raised or nil
+  if not ok or type(r) ~= "table" then return nil end
+  return r
+end
+
+---Write a result whole: beside its place, then renamed into it.
+local function write_result(scratch, r)
+  vim.fn.mkdir(scratch, "p")
+  local path = M.result_file(scratch)
+  local f = io.open(path .. ".new", "w")
+  if not f then return false end
+  local ok = f:write(vim.json.encode(r)) ~= nil
+  ok = (f:close() == true) and ok
+  return ok and uv.fs_rename(path .. ".new", path) == true
 end
 
 ---The command that installs names: a headless Neovim of this same program,
 ---started `--clean` (no init.lua, no user folder on its runtimepath) to run
 ---the child script alone, told where the config and the plugins are, where
----to write lazy.nvim's own files, and which plugins to update.
+---to write lazy.nvim's own files, which file is the lock it is handed, which
+---process starts it, how long it has, and which plugins to update.
 ---@param config_dir string
 ---@param lazy_root string
 ---@param names string[]
 ---@return string[]
 function M.update_command(config_dir, lazy_root, names)
-  local cmd = { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), config_dir, lazy_root, M.scratch_dir() }
+  local cmd = {
+    vim.v.progpath, "--clean", "--headless", "-l", M.child_script(),
+    config_dir, lazy_root, M.scratch_dir(), M.lock_file(lazy_root), tostring(uv.os_getpid()), tostring(M.UPDATE_TIMEOUT_MS),
+  }
   vim.list_extend(cmd, names)
   return cmd
 end
 
+---The real lazy-lock.json, given the commits plugins are at now: only the
+---commit of a plugin the file already has is changed, on that plugin's own
+---line, and every other byte of the file stays as it was (a field this does
+---not know, on any entry, is kept: nothing is re-encoded).
+---
+---The file as it stands is checked first, and so is the result before it is
+---written: it must be the original with those commits and nothing else.
+---The write goes to a file beside it, is checked at each step (write, flush,
+---close, size), and only then renamed over the real one. On any doubt the
+---real file is left byte for byte as it was.
+---
+---The answer: "written"; "unchanged" (nothing to change); "declined: …"
+---(the file is not one this knows how to change); "error: …" (it could not
+---be written).
+---@param lockfile string
+---@param commits table<string,string>
+---@return string
+function M.merge_lock(lockfile, commits)
+  local f = io.open(lockfile, "rb")
+  if not f then return "declined: there is no lock file" end
+  local text = f:read("*a") or ""
+  f:close()
+  local ok, lock = pcall(vim.json.decode, text)
+  if not ok or type(lock) ~= "table" or vim.islist(lock) and #lock > 0 then return "declined: the lock file is no JSON object" end
+  local lines = vim.split(text, "\n", { plain = true })
+  local at = {} ---@type table<string, integer>  the line each plugin's entry begins and ends on
+  for i, line in ipairs(lines) do
+    local name = line:match('^%s*"([^"\\]+)"%s*:%s*{.*}%s*,?%s*$')
+    if name then at[name] = at[name] and -1 or i end
+  end
+  local changed = false
+  for name, commit in pairs(commits) do
+    local e = lock[name]
+    if e ~= nil then
+      if type(commit) ~= "string" or not commit:match("^%x+$") then return "declined: " .. name .. " is at no commit" end
+      if type(e) ~= "table" or type(e.commit) ~= "string" or not e.commit:match("^%x+$") then
+        return "declined: " .. name .. "'s entry has no commit"
+      end
+      if e.commit ~= commit then
+        local i = at[name]
+        if not i or i < 0 then return "declined: " .. name .. "'s entry is not on a line of its own" end
+        local line, n = lines[i]:gsub('("commit"%s*:%s*")' .. e.commit .. '(")', "%1" .. commit .. "%2")
+        if n ~= 1 then return "declined: " .. name .. "'s commit is not written once on its line" end
+        lines[i] = line
+        changed = true
+      end
+    end
+  end
+  if not changed then return "unchanged" end
+  local new = table.concat(lines, "\n")
+  -- the result, read back: the original with those commits and nothing else
+  local ok2, lock2 = pcall(vim.json.decode, new)
+  if not ok2 or type(lock2) ~= "table" then return "declined: the change would not leave a JSON object" end
+  for name, e in pairs(lock) do
+    local want = vim.deepcopy(e)
+    if type(want) == "table" and commits[name] ~= nil then want.commit = commits[name] end
+    if not vim.deep_equal(lock2[name], want) then return "declined: the change would touch more than " .. name .. "'s commit" end
+  end
+  for name in pairs(lock2) do
+    if lock[name] == nil then return "declined: the change would add " .. name end
+  end
+  local tmp = lockfile .. ".autovim-new"
+  local out = M._open(tmp, "wb")
+  if not out then return "error: " .. tmp .. " could not be opened" end
+  local wrote = out:write(new) ~= nil
+  local flushed = out:flush() ~= nil
+  local closed = out:close() == true
+  local st = uv.fs_stat(tmp)
+  if not (wrote and flushed and closed and st and st.size == #new) then
+    os.remove(tmp)
+    return "error: the new lock file could not be written whole"
+  end
+  if uv.fs_rename(tmp, lockfile) ~= true then
+    os.remove(tmp)
+    return "error: the new lock file could not be put in place"
+  end
+  return "written"
+end
+
 ---What the update's own Neovim does (startup_update_child.lua calls it with
 ---its arguments: the config's folder, the plugins' folder, a scratch folder,
----then the names), answering its exit code: 0 when lazy.nvim's update of the
----names ran and no step of any of them ended in an error; 2 when one did (a
----build step that failed), and the result file says whose and which; 3 when
----none did and lazy.nvim's command itself raised; 4 when a name is not one of
----AutoVim's own plugins, and then nothing is done; 5 when lazy.nvim could not
----be asked how the plugins' steps went, or the answer could not be written.
+---the lock's file, the pid of the Neovim that starts it, how long it has in
+---ms, then the names). It answers the code it ends with, and writes how the
+---update went (read_result):
 ---
----lazy.nvim is given the cut-down specs of the names and nothing else, is
----told to install nothing that is missing, and writes its lock file, its
----state and its package cache in the scratch folder: a lock file written
----here would hold these plugins alone.
+---  0  lazy.nvim's update of the names ran and no step of any ended in an error
+---  2  a step did (a build step that failed): the result says whose and which
+---  3  none did, and lazy.nvim's command itself raised
+---  4  a name is not one of AutoVim's own plugins, or an argument is missing:
+---     nothing is done
+---  5  lazy.nvim could not be asked how the steps went, or the result could
+---     not be written
+---  7  it was not handed the lock, or the Neovim that started it is gone
+---     already: nothing is done
+---
+---It begins only as the holder of the lock: descriptor LOCK_FD must be the
+---lock's own file, and the lock on it must be had at once, which it is when
+---that descriptor is the open file its starter locked (a lock belongs to the
+---open file, and both have it), and is not when the file is locked through
+---any other. So nothing is written to a plugin folder by a process that
+---does not hold the lock, and the lock stays held for as long as this
+---process lives, whatever becomes of its starter.
+---
+---lazy.nvim is given the cut-down specs of the names and nothing else: no
+---project's own spec file (`local_spec`, a `.lazy.lua` in the working folder
+---or above it, which lazy.nvim would run), nothing missing installed, and
+---its lock file, its state and its package cache in the scratch folder. The
+---real lock file gets each plugin's commit here, under the lock
+---(merge_lock).
+---
+---It gives itself `deadline` ms. At the end, in time or not, it stops what
+---it started: when it leads a process group of its own (its starter starts
+---it so), its last act is to stop that group, itself included. A group's id
+---is its leader's pid, so this is the one process that can name that group
+---with no doubt. The result is written before that, and is the record of
+---how the update went.
 ---@param a string[]
 ---@return integer
 function M.child_main(a)
-  local config_dir, lazy_root, scratch = a[1], a[2], a[3]
+  local config_dir, lazy_root, scratch, lock_path = a[1], a[2], a[3], a[4]
+  local parent, deadline = tonumber(a[5]), tonumber(a[6])
   local names = {}
-  for i = 4, #a do
+  for i = 7, #a do
     names[#names + 1] = a[i]
   end
-  if not (config_dir and lazy_root and scratch) or #names == 0 then return 4 end
+  if not (config_dir and lazy_root and scratch and lock_path and parent and deadline) or #names == 0 then return 4 end
   local specs = M.child_specs(config_dir, names)
   if #specs ~= #names then return 4 end
+  -- the lock, handed over
+  local mine, its = uv.fs_fstat(M.LOCK_FD), uv.fs_stat(lock_path)
+  local handed = mine ~= nil and its ~= nil and mine.ino == its.ino and mine.dev == its.dev and flock(M.LOCK_FD, LOCK_EX + LOCK_NB)
+  if not handed then return 7 end
+  if uv.os_getppid() ~= parent then return 7 end -- its starter is gone before anything was begun
+  local me = uv.os_getpid()
+  local leads = (pcall(function() return ffi.C.getpgrp end)) and ffi.C.getpgrp() == me
+  ---Stop everything this Neovim started: its own process group, itself with it.
+  local function stop_all()
+    if leads then uv.kill(-me, "sigkill") end
+  end
+  local timer = uv.new_timer()
+  timer:start(deadline, 0, function()
+    stop_all()
+    vim.schedule(function() os.exit(6) end) -- when it leads no group of its own
+  end)
+
   pcall(vim.fn.delete, scratch, "rf")
   vim.fn.mkdir(scratch, "p")
   vim.go.loadplugins = true -- `-l` turns it off, and lazy.nvim's setup does nothing without it
   vim.opt.rtp:prepend(lazy_root .. "/lazy.nvim")
   require("lazy").setup({
     spec = specs,
+    local_spec = false, -- no `.lazy.lua` of the working folder or of one above it
     root = lazy_root,
     lockfile = scratch .. "/lazy-lock.json",
     state = scratch .. "/state.json",
@@ -689,132 +776,146 @@ function M.child_main(a)
   -- own lock file's step asserts on a checkout it cannot name a branch for):
   -- that is said as itself, and each plugin is still judged by its own steps.
   local okc, raised = pcall(vim.cmd, "Lazy! update " .. table.concat(names, " "))
-  -- What failed, by plugin: the step of lazy.nvim's that ended in an error (a
-  -- fetch, a checkout, a build step) and what it said. A plugin's checkout
-  -- can be at its new release with its build step failed, so the process's
-  -- end and the checkout alone do not say an update was made.
-  local failed, any = {}, false
+  -- How it went, by plugin: the step of lazy.nvim's that ended in an error (a
+  -- fetch, a checkout, a build step) and what it said, or done; and where
+  -- its checkout is. A checkout can be at its new release with its build
+  -- step failed, so neither this process's end nor the checkout says an
+  -- update was made: this does.
+  local plugins, any = {}, false
   local okf = pcall(function()
-    local Config = require("lazy.core.config")
+    local Config, Git = require("lazy.core.config"), require("lazy.manage.git")
     for _, name in ipairs(names) do
       local p = Config.plugins[name]
+      local o = { state = "done" }
       for _, task in ipairs(p and p._ and p._.tasks or {}) do
         if task:has_errors() then
           local oko, said = pcall(function() return task:output(vim.log.levels.ERROR) end)
-          failed[name] = { step = tostring(task.name), said = (oko and type(said) == "string") and said:sub(1, 400) or "" }
+          o = { state = "failed", step = tostring(task.name), said = (oko and type(said) == "string") and said:sub(1, 400) or "" }
           any = true
           break
         end
       end
+      local info = p and p.dir and Git.info(p.dir) or nil
+      o.head = info and info.commit or nil
+      plugins[name] = o
     end
   end)
-  if not okf then return 5 end -- lazy.nvim could not be asked: nothing is known of any plugin
-  local f = io.open(M.result_file(scratch), "w")
-  if not f then return 5 end
-  f:write(vim.json.encode({ failed = any and failed or vim.empty_dict(), raised = (not okc) and tostring(raised):sub(1, 600) or nil }))
-  f:close()
-  if any then return 2 end
-  return okc and 0 or 3
+  if not okf then
+    write_result(scratch, { complete = false, why = "lazy.nvim could not be asked how the plugins' steps went", exit = 5 })
+    stop_all()
+    return 5
+  end
+  -- the real lock file, under the lock: each plugin's checkout as it is now
+  local commits = {}
+  for name, o in pairs(plugins) do
+    commits[name] = o.head
+  end
+  local code = any and 2 or (okc and 0 or 3)
+  local wrote = write_result(scratch, {
+    complete = true,
+    plugins = plugins,
+    raised = (not okc) and tostring(raised):sub(1, 600) or nil,
+    lock_file = M.merge_lock(config_dir .. "/lazy-lock.json", commits),
+    exit = code,
+  })
+  timer:stop()
+  if not wrote then code = 5 end
+  stop_all()
+  return code
 end
 
----Install pending, waiting for it: true when the update's Neovim ended well.
----It is started as the head of a process group of its own, the lock is told
----that group writes, and when it has not ended in time the whole group is
----stopped: git and a build step it started do not go on writing the plugin
----folder after this returns.
+---Make the update: start the second Neovim with the lock this process holds
+---in its hand (as its descriptor LOCK_FD), wait for it, and read what it
+---wrote. It answers that result (read_result's; nil when there is none) and
+---how the process ended, in words.
+---
+---The update has ended when its process has. A second Neovim that does not
+---end within its own time and STOP_GRACE_MS more is stopped with its
+---process group, by its own pid, and only while this process has not yet
+---been told of its end: until then it is this process's own child, running
+---or not yet collected, and its pid can name nothing else. No signal is
+---sent after that, and none ever from a number written down: what a second
+---Neovim started is its own to stop (child_main). A stop that is not seen
+---to work is no proof that writing has ended; the lock, which that Neovim
+---still holds, says so to every start, this one too (run).
 ---@param pending { name: string }[]
 ---@param config_dir string
 ---@param lazy_root string
----@return boolean ok, string? err
+---@return table? result, string how
 function M.update(pending, config_dir, lazy_root)
+  local fd = M.lock_fd()
+  if not fd then return nil, "it was not started: the lock is not held" end
   local names = {}
   for _, p in ipairs(pending) do
     names[#names + 1] = p.name
   end
-  local res
-  os.remove(M.result_file()) -- an answer is this update's, or there is none
-  local proc = M._system(M.update_command(config_dir, lazy_root, names), { text = true, detach = true }, function(r) res = r end)
-  M.set_writer(proc.pid)
-  -- It has ended when its process has: vim.system answers only once its output is closed too,
-  -- and a process it left behind may hold that open long after it is gone.
-  local function ended() return res ~= nil or (proc.is_closing ~= nil and proc:is_closing()) end
-  local done = vim.wait(M.UPDATE_TIMEOUT_MS, ended, 50)
-  if not done then
-    pcall(uv.kill, -proc.pid, "sigkill") -- the group: the headless Neovim and whatever it started
-    pcall(function() proc:kill(9) end)
-    vim.wait(5000, function() return res ~= nil end, 50)
-    stop_group(proc.pid)
-    keep_log("stopped: it did not end in time", res)
-    return false, "it did not end in time and was stopped"
-  end
-  stop_group(proc.pid) -- nothing it started outlives it, and its output is closed with what held it
-  vim.wait(5000, function() return res ~= nil end, 20)
-  if not res then -- a process that left its group (a daemon) still holds the output
-    keep_log("ended, and its output was never closed", nil)
-    return false, "it ended, and how it ended could not be read", (M.read_result())
-  end
-  keep_log(("exit %d"):format(res.code), res)
-  local failed, raised = M.read_result()
-  if res.code == 2 then return false, "a step of the update failed", failed end
-  if res.code == 3 and failed then
-    return false, "lazy.nvim raised: " .. vim.trim((raised or ""):match("[^\n]*") or ""):sub(1, 200), failed
-  end
-  if res.code ~= 0 then return false, ("exit %d"):format(res.code), failed end
-  if not failed then return false, "it did not say how each plugin's update went" end
-  return true, nil, failed
-end
-
----Write the new commit of each updated plugin into lazy.nvim's lock file, in
----the format lazy.nvim writes it in. A plugin the lock file does not have is
----not added, and a lock file that cannot be read whole is left as it is.
----@param lockfile string
----@param commits table<string,string>  plugin name → its commit now
----@return boolean changed
-function M.merge_lock(lockfile, commits)
-  local f = io.open(lockfile, "r")
-  if not f then return false end
-  local text = f:read("*a")
-  f:close()
-  local ok, lock = pcall(vim.json.decode, text)
-  if not ok or type(lock) ~= "table" then return false end
-  local changed = false
-  for name, commit in pairs(commits) do
-    if type(lock[name]) == "table" and lock[name].commit ~= commit then
-      lock[name].commit = commit
-      changed = true
+  os.remove(M.result_file()) -- a result is this update's, or there is none
+  local home = vim.fn.fnamemodify(M.scratch_dir(), ":h")
+  vim.fn.mkdir(home, "p")
+  local argv = M.update_command(config_dir, lazy_root, names)
+  local out, err = uv.new_pipe(false), uv.new_pipe(false)
+  local printed = { out = {}, err = {} }
+  local ended ---@type { code: integer, signal: integer }?
+  local handle, pid
+  local function close_all()
+    for _, h in ipairs({ out, err, handle }) do
+      if h and not h:is_closing() then h:close() end
     end
   end
-  if not changed then return false end
-  local names = vim.tbl_keys(lock)
-  table.sort(names)
-  local lines = {}
-  for _, name in ipairs(names) do
-    local e = lock[name]
-    if type(e) ~= "table" or type(e.branch) ~= "string" or type(e.commit) ~= "string" then return false end
-    lines[#lines + 1] = ([[  %q: { "branch": %q, "commit": %q }]]):format(name, e.branch, e.commit)
+  local started, raised = pcall(function()
+    handle, pid = M._spawn(argv[1], {
+      args = vim.list_slice(argv, 2),
+      stdio = { nil, out, err, fd }, -- the lock, as its descriptor 3
+      detached = true, -- the head of a process group of its own
+      cwd = home,
+    }, function(code, signal) ended = { code = code, signal = signal } end)
+  end)
+  if not started then
+    close_all()
+    error(raised, 0)
   end
-  local out = io.open(lockfile .. ".new", "wb")
-  if not out then return false end
-  out:write("{\n" .. table.concat(lines, ",\n") .. "\n}\n")
-  out:close()
-  return uv.fs_rename(lockfile .. ".new", lockfile) == true
+  if not handle then
+    close_all()
+    keep_log("it could not be started: " .. tostring(pid))
+    return nil, "it could not be started"
+  end
+  out:read_start(function(_, data) printed.out[#printed.out + 1] = data end)
+  err:read_start(function(_, data) printed.err[#printed.err + 1] = data end)
+  local how
+  if M._wait(M.UPDATE_TIMEOUT_MS + M.STOP_GRACE_MS, function() return ended ~= nil end, 50) then
+    how = ended.signal ~= 0 and ("signal %d"):format(ended.signal) or ("exit %d"):format(ended.code)
+  else
+    if ended == nil then M._kill(-pid, "sigkill") end
+    M._wait(5000, function() return ended ~= nil end, 50)
+    how = ended and "it did not end in time and was stopped" or "it did not end in time and could not be stopped"
+  end
+  M._wait(200, function() return false end, 50) -- what it printed last
+  close_all()
+  local result = M.read_result()
+  local record = (type(result) == "table" and result.complete == true) and ("complete, code " .. tostring(result.exit)) or "none that is complete"
+  keep_log(how .. "; its own record: " .. record, table.concat(printed.out), table.concat(printed.err))
+  return result, how
 end
 
 ---What `run` did, said once the start is over, through whatever shows notices by then.
-local function say_later(done, kept, err, broken)
+---@param r table  run's report
+local function say_later(r)
   local function say()
-    if #done > 0 then M._notify("Updated at start: " .. table.concat(done, ", "), vim.log.levels.INFO) end
-    if broken and #broken > 0 then
-      M._notify("The update failed for: " .. table.concat(broken, ", ") .. ". Run :Lazy to see what it said.", vim.log.levels.ERROR)
+    local seen = " Run :Lazy to see the plugins; what the update printed is in " .. M.log_file()
+    if #r.updated > 0 then M._notify("Updated at start: " .. table.concat(r.updated, ", "), vim.log.levels.INFO) end
+    if #r.failed > 0 then
+      M._notify("The update failed for: " .. table.concat(r.failed, ", ") .. ". Run :Lazy to see what it said.", vim.log.levels.ERROR)
     end
-    if #kept > 0 then
+    if #r.unknown > 0 then
       M._notify(
-        "Not updated: " .. table.concat(kept, ", ") .. (err and (" (" .. err .. ")") or "") .. ". Run :Lazy update to see why.",
+        "It is not known how the update went for: " .. table.concat(r.unknown, ", ") .. (r.error and (" (" .. r.error .. ")") or "") .. "." .. seen,
         vim.log.levels.WARN
       )
-    elseif err then
-      M._notify("The update did not end well (" .. err .. "). Run :Lazy to see the plugins; what it printed is in " .. M.log_file(), vim.log.levels.WARN)
     end
+    if #r.kept > 0 then
+      M._notify("Not updated: " .. table.concat(r.kept, ", ") .. ". Run :Lazy update to see why.", vim.log.levels.WARN)
+    end
+    if r.error and #r.unknown == 0 then M._notify("The update did not end well (" .. r.error .. ")." .. seen, vim.log.levels.WARN) end
   end
   if vim.v.vim_did_enter == 1 then
     vim.schedule(say)
@@ -825,6 +926,17 @@ end
 
 ---The check and the update. It does not raise, and returns what it did, for
 ---the tests and for `:lua =vim.g.autovim_startup_update`.
+---
+---Each pending plugin ends in one of four lists, by the update's own result
+---and by where its checkout is found afterwards:
+---
+---  updated  its steps are done, and its checkout is at the release
+---  failed   a step ended in an error (its checkout may be at the release)
+---  kept     its steps are done, and its checkout is somewhere else
+---  unknown  there is no word on its steps (the update was stopped, left no
+---           result, or left one that is not complete), or its checkout
+---           could not be read: it is never called updated on its checkout
+---           alone
 ---@param o? { config_dir?: string, lazy_root?: string, wanted?: table, alone?: boolean|fun(ms: integer): boolean }
 function M.run(o)
   o = o or {}
@@ -849,9 +961,14 @@ function M.run(o)
     return report
   end
   local config_dir = o.config_dir or vim.fn.stdpath("config")
-  local lazy_root = o.lazy_root or (vim.fn.stdpath("data") .. "/lazy")
+  local lazy_root = o.lazy_root or M.lazy_root()
   local state = M.read_state()
-  local pending = M.pending(M.pinned(config_dir), lazy_root, state, deadline)
+  local pinned, why_none = M.pinned(config_dir)
+  if why_none then
+    report.skipped = why_none
+    return report
+  end
+  local pending = M.pending(pinned, lazy_root, state, deadline)
   report.checked = true
   report.pending = pending
   if #pending == 0 then return report end
@@ -859,21 +976,16 @@ function M.run(o)
   -- The lock first, then the process list again: a Neovim that started
   -- before the lock is running by now and is seen; one that starts after it
   -- waits for the lock (wait_unlocked).
-  if not M.lock() then
+  if not M.lock(lazy_root) then
     report.skipped = "another Neovim's update is running"
     return report
   end
-  -- From here the lock is this process's, and is given back whatever
-  -- happens: a writer that was started is stopped first (update does that
-  -- itself when it returns; lock_holder's writer is whatever is left).
+  -- From here the lock is this process's, and its hold on it is let go
+  -- whatever happens.
   local ok, err = xpcall(function()
     deadline = now_ms() + M.CHECK_TIMEOUT_MS
     if not alone() then
       report.skipped = "another Neovim started meanwhile"
-      return
-    end
-    if not M.holds() then -- this process stood still for longer than a lock lasts (a suspended machine)
-      report.skipped = "the lock was lost"
       return
     end
     local parts = {}
@@ -885,55 +997,80 @@ function M.run(o)
     vim.api.nvim_echo({ { "AutoVim: updating " .. table.concat(parts, ", ") .. " …" } }, false, {})
     pcall(vim.cmd, "redraw")
 
-    local made, why_not, failed = M.update(pending, config_dir, lazy_root)
-    failed = failed or {}
+    local result, how = M.update(pending, config_dir, lazy_root)
     local jobs = {}
     for _, p in ipairs(pending) do
       jobs[p.name] = { "git", "-C", lazy_root .. "/" .. p.name, "rev-parse", "HEAD" }
     end
     local heads = ask_all(jobs, now_ms() + M.VERIFY_TIMEOUT_MS)
-    -- Each plugin by itself: updated when its checkout is at the release AND
-    -- no step of its update failed; failed when a step did (its checkout may
-    -- be at the release all the same: a build step runs after it); kept back
-    -- otherwise. The lock file says where a checkout is, whichever it was.
-    local done, kept, broken, commits = {}, {}, {}, {}
+    local complete = type(result) == "table" and result.complete == true and type(result.plugins) == "table"
+    local done, kept, broken, unknown = {}, {}, {}, {}
     for _, p in ipairs(pending) do
-      local at_release = heads[p.name] == p.commit
-      if at_release then commits[p.name] = p.commit end
-      if failed[p.name] then
-        broken[#broken + 1] = ("%s (%s)"):format(p.name, tostring(failed[p.name].step))
-      elseif at_release then
+      local r = complete and result.plugins[p.name] or nil
+      if type(r) ~= "table" or heads[p.name] == nil then
+        unknown[#unknown + 1] = p.name
+      elseif r.state == "failed" then
+        broken[#broken + 1] = ("%s (%s)"):format(p.name, tostring(r.step))
+      elseif r.state ~= "done" then
+        unknown[#unknown + 1] = p.name
+      elseif heads[p.name] == p.commit then
         done[#done + 1] = ("%s %s → %s"):format(p.name, p.from, p.to)
       else
         kept[#kept + 1] = p.name
       end
     end
-    M.merge_lock(config_dir .. "/lazy-lock.json", commits)
-    report.updated, report.kept, report.failed = done, kept, broken
-    -- a failure that is told plugin by plugin is not said a second time as the whole update's
-    report.error = (not made and #broken == 0) and why_not or nil
-    say_later(done, kept, report.error, broken)
+    report.updated, report.kept, report.failed, report.unknown = done, kept, broken, unknown
+    report.ended = how
+    -- what is to be said of the update as a whole
+    local errs = {}
+    if not complete then
+      local said = {
+        ["exit 4"] = "it was asked for a plugin that is not one of AutoVim's own",
+        ["exit 7"] = "it was not handed the lock, or the Neovim that started it was gone",
+      }
+      errs[#errs + 1] = (type(result) == "table" and type(result.why) == "string") and result.why
+        or said[how]
+        or (how == "exit 0" or how:match("^signal")) and (how .. ", with no word on how each plugin's update went")
+        or how
+    else
+      if type(result.raised) == "string" then
+        errs[#errs + 1] = "lazy.nvim raised: " .. vim.trim(result.raised:match("[^\n]*") or ""):sub(1, 200)
+      end
+      report.lock_file = result.lock_file
+      if result.lock_file ~= "written" and result.lock_file ~= "unchanged" then
+        errs[#errs + 1] = "lazy-lock.json: " .. tostring(result.lock_file)
+      end
+    end
+    report.error = #errs > 0 and table.concat(errs, "; ") or nil
+    say_later(report)
   end, function(e) return tostring(e) end)
-  local h = read_lock()
-  if h and mine ~= nil and h.name == mine then stop_group(h.writer) end
   M.unlock()
   if not ok then report.error = err end
+  -- This process's hold is let go. If the lock is held still, the second
+  -- Neovim lives on (it could not be stopped) and may be writing: this start
+  -- is one more that must not read the plugin folder.
+  if M.locked(lazy_root) then report.unresolved = "the update could not be stopped" end
   return report
 end
 
 ---Everything this module does at a start: first wait for an update another
----Neovim is making, then check and update as `run` says.
+---Neovim is making, then check and update as `run` says. A report with
+---`unresolved` set is a start that must not read the plugin folder: the
+---wait was interrupted or ran out with the lock still held, or this start's
+---own update could not be stopped.
 ---@param o? table  as `run` takes
 function M.before_lazy(o)
-  local waited = M.wait_unlocked()
+  o = o or {}
+  local waited, let_go, why = M.wait_unlocked(o.lazy_root)
+  if not let_go then return { checked = false, waited_ms = waited, unresolved = why } end
   local report = M.run(o)
   if waited > 0 then report.waited_ms = waited end
   return report
 end
 
 ---before_lazy, for config/lazy.lua to call before lazy.nvim's setup: what it
----did, or `{ error = … }` when it raised. A start goes on whatever happens
----here.
+---did, or `{ error = … }` when it raised. config/lazy.lua goes on to
+---lazy.nvim's setup unless the report says `unresolved`.
 ---@param o? table  as `run` takes
 function M.at_start(o)
   local ok, report = pcall(M.before_lazy, o)
