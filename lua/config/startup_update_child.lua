@@ -9,4 +9,6 @@
 local here = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
 local lua_dir = vim.fn.fnamemodify(here, ":h")
 package.path = lua_dir .. "/?.lua;" .. lua_dir .. "/?/init.lua;" .. package.path
-os.exit(require("config.startup_update").child_main(arg))
+local M = require("config.startup_update")
+-- its other part: `… -l <this file> keep <lock file> <process group>` is the lock's keeper
+os.exit(arg[1] == "keep" and M.keeper_main(arg) or M.child_main(arg))

@@ -232,8 +232,10 @@ starts, so a new patch release needs no `:Lazy update`:
   headless Neovim: a plugin's build step runs, and `lazy-lock.json` gets the
   new commit of each plugin that was updated. That one start waits for the
   build (autodb's is a Go build), three minutes at most, and says on the
-  last screen line what it is updating. Ctrl-C stops the update: it is tried
-  again at the next start.
+  last screen line what it is updating. Ctrl-C stops the update. A plugin
+  whose files were not yet changed is tried again at the next start. One
+  whose files were, with its build step cut short, is not: the notice names
+  it, and `:Lazy build <name>` runs its build.
 - **That second Neovim runs nothing of yours.** It is started `--clean`: no
   `init.lua`, no file under `lua/custom/`, no project's own `.lazy.lua`. It
   is given only the plugins being updated, loads none of them, and installs
@@ -249,9 +251,12 @@ starts, so a new patch release needs no `:Lazy update`:
   The lock is the operating system's own, on a file beside the plugin
   folder, held by whatever is writing: it holds when the Neovim that began
   the update has died, and it is free the moment the writer is gone.
-  Nothing the writer starts holds it: a build step that leaves a program
-  running does not keep later starts waiting. If a second Neovim starts
-  between the check and the update, the update is given up for that start.
+  A small keeper process holds it too, for as long as anything the update
+  started in its own process group is still running, whichever Neovim is
+  closed or killed meanwhile. A program a build step puts in a session of
+  its own (a daemon) is outside that, and does not keep later starts
+  waiting. If a second Neovim starts between the check and the update, the
+  update is given up for that start.
 - **A Neovim that cannot wait it out starts without plugins**, and says so:
   when you press Ctrl-C during the wait, or the wait runs out (three and a
   half minutes) with the update still running, or it cannot tell whether an
