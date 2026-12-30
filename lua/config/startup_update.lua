@@ -1589,7 +1589,7 @@ function M.update(pending, config_dir, lazy_root)
   -- however the keeper fails to be.
   local keeper = { ended = false }
   do
-    local kargv = M.keeper_command(lazy_root, pid)
+    local kargv = M.keeper_command(lazy_root, pid, true)
     local okk, khandle = pcall(M._spawn_keeper, kargv[1], {
       args = vim.list_slice(kargv, 2),
       stdio = { nil, nil, nil, fd, word.write }, -- the lock, and where it says that it holds it
@@ -1702,21 +1702,28 @@ end
 
 ---The command of the lock's keeper: a headless Neovim of this program that
 ---runs the child script's other part, told the lock's file and the process
----group to watch.
+---group to watch; and, when it is handed a descriptor to say its word on
+---(`says`), told so by a last word of its own. A keeper that is not told
+---so touches no descriptor but the lock's: what is open at that number in
+---a process that was handed nothing there is its own.
 ---@param lazy_root string
 ---@param pgid integer
+---@param says? boolean
 ---@return string[]
-function M.keeper_command(lazy_root, pgid)
-  return { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", M.lock_file(lazy_root), tostring(pgid) }
+function M.keeper_command(lazy_root, pgid, says)
+  local cmd = { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", M.lock_file(lazy_root), tostring(pgid) }
+  if says then cmd[#cmd + 1] = "says" end
+  return cmd
 end
 
 ---Say the keeper's word on the descriptor it was handed for it, once, and
----close that descriptor. The word is written only into a pipe, and into no
----other file that happens to be open there. The descriptor is closed
----whatever it is, and when it could not be asked what it is: an end of the
----pipe left open here would keep the second Neovim waiting for a word that
----is not coming, where it should read the pipe's end and stop. A reader
----that is gone already makes no difference to the keeping.
+---close that descriptor. The word is written only into a pipe. The
+---descriptor is closed whatever it is, and when it could not be asked what
+---it is: an end of the pipe left open here would keep the second Neovim
+---waiting for a word that is not coming, where it should read the pipe's
+---end and stop. So this is called only for a descriptor that was handed
+---over (keeper_main, on its starter's word). A reader that is gone already
+---makes no difference to the keeping.
 ---@param fd integer
 ---@param pgid integer
 function M.say_word(fd, pgid)
@@ -1728,7 +1735,8 @@ end
 ---What the lock's keeper does (startup_update_child.lua calls it for "keep",
 ---the lock's file, a process group's id): it holds the lock it was handed,
 ---as the second Neovim does and by the same check, says so on WORD_FD
----(the group's leader begins nothing before it has read that), and ends,
+---when its starter told it that it was handed that descriptor ("says":
+---the group's leader begins nothing before it has read the word), and ends,
 ---letting go, when nothing of that group can run any more (group_over:
 ---the group is gone, or all that is left of it has ended and was not
 ---collected). It sends no signal, starts nothing, and has no time limit:
@@ -1743,7 +1751,7 @@ function M.keeper_main(a)
   local lock_path, pgid = a[2], tonumber(a[3])
   if not (lock_path and pgid and pgid > 1) then return 4 end
   if not handed_the_lock(lock_path) then return 7 end
-  M.say_word(M.WORD_FD, pgid)
+  if a[4] == "says" then M.say_word(M.WORD_FD, pgid) end
   -- It waits with the loop running (and not asleep in the system): a
   -- signal sent to end it (SIGTERM, at a logout or by hand) is then taken,
   -- and ends it as it ends any Neovim.

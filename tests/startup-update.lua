@@ -1532,6 +1532,8 @@ os.exit(0)
   -- The lock's keeper: the one holder whose life is the life of what an update started.
   eq("the keeper is a headless Neovim of this program, started clean, told the lock's file and the process group it watches",
     M.keeper_command("/lazy", 4242), { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", "/lazy.autovim-update.lock", "4242" })
+  eq("and told by one more word when it is handed a descriptor to say its word on",
+    M.keeper_command("/lazy", 4242, true), { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", "/lazy.autovim-update.lock", "4242", "says" })
   local kres = vim.system(M.keeper_command(lazy_root, me), { text = true }):wait(60000)
   eq("a keeper that is handed no lock ends with 7, at once: it holds nothing", kres.code, 7)
   kres = vim.system({ vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", M.lock_file(lazy_root), "0" }, { text = true }):wait(60000)
@@ -1540,7 +1542,7 @@ os.exit(0)
     local sleeper, sleeper_pid = uv.spawn("sleep", { args = { "60" }, detached = true }, function() end)
     ok("this process takes the lock", M.lock(lazy_root))
     local p = assert(uv.pipe())
-    local kargv, kcode = M.keeper_command(lazy_root, sleeper_pid), nil
+    local kargv, kcode = M.keeper_command(lazy_root, sleeper_pid, true), nil
     local kh = real_spawn(kargv[1], { args = vim.list_slice(kargv, 2), stdio = { nil, nil, nil, M.lock_fd(), p.write }, detached = true }, function(c) kcode = c end)
     uv.fs_close(p.write)
     M.unlock() -- from here the keeper alone holds the lock
@@ -1566,7 +1568,7 @@ os.exit(0)
       ok("this process takes the lock", M.lock(lazy_root))
       local another = assert(uv.fs_open(M.lock_file(lazy_root), "a+", 384))
       local p2 = assert(uv.pipe())
-      local argv2, code2 = M.keeper_command(lazy_root, watched_pid), nil
+      local argv2, code2 = M.keeper_command(lazy_root, watched_pid, true), nil
       local h2 = real_spawn(argv2[1], { args = vim.list_slice(argv2, 2), stdio = { nil, nil, nil, another, p2.write }, detached = true }, function(c) code2 = c end)
       uv.fs_close(p2.write)
       uv.fs_close(another)
@@ -1592,7 +1594,7 @@ os.exit(0)
     local bystander = sandbox .. "/open-where-the-word-goes"
     local bfd = assert(uv.fs_open(bystander, "w", 420))
     ok("this process takes the lock", M.lock(lazy_root))
-    kargv, kcode = M.keeper_command(lazy_root, ended_pid()), nil -- a group that is gone already: it ends at once
+    kargv, kcode = M.keeper_command(lazy_root, ended_pid(), true), nil -- a group that is gone already: it ends at once
     kh = real_spawn(kargv[1], { args = vim.list_slice(kargv, 2), stdio = { nil, nil, nil, M.lock_fd(), bfd }, detached = true }, function(c) kcode = c end)
     vim.wait(20000, function() return kcode ~= nil end, 20)
     uv.fs_close(bfd)
@@ -1796,7 +1798,9 @@ ctypes.CDLL(None).pthread_exit(None)
         { all_of(p2.read) }, { "", true })
     end
   end
-  do -- The keeper can be ended from outside (at a logout, or by hand): it takes the signal.
+  do -- The keeper can be ended from outside (at a logout, or by hand): it takes the signal. This one
+    -- is handed the lock and nothing to say its word on, and is not told to say it: it then touches
+    -- no descriptor but the lock's (what is open at that number in such a process is Neovim's own).
     local sleeper, sleeper_pid = uv.spawn("sleep", { args = { "60" }, detached = true }, function() end)
     ok("this process takes the lock", M.lock(lazy_root))
     local kargv, kended = M.keeper_command(lazy_root, sleeper_pid), nil
@@ -2136,7 +2140,7 @@ do
     said()
     -- a keeper that is started and was not handed the lock (it is told another file): it says nothing and ends
     M._spawn_keeper = function(path, opts, on_exit)
-      opts.args[#opts.args - 1] = sandbox .. "/not-the-lock"
+      opts.args[#opts.args - 2] = sandbox .. "/not-the-lock" -- (… "keep", the lock's file, the group, "says")
       return spawn_keeper(path, opts, on_exit)
     end
     signals = {}
