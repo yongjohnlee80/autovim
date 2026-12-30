@@ -14,6 +14,63 @@ if not (vim.uv or vim.loop).fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
+-- AutoVim's own plugins, updated inside their pins before anything is loaded:
+-- only in the first Neovim, and only when it is opened on a folder or on
+-- nothing (see config.startup_update; AUTOVIM_NO_STARTUP_UPDATE=1 turns it
+-- off). Every start first waits for an update another Neovim is making. It
+-- never stops a start: what it did, or why not, is kept in
+-- vim.g.autovim_startup_update.
+--
+-- One case starts differently. When another Neovim is still writing the
+-- plugin folder and this one could not wait it out (the wait was interrupted
+-- with Ctrl-C, or ran out, or it could not be told whether an update is
+-- running, or this start's own update, or what it started, still runs),
+-- the report says `unresolved`. Loading plugins then would read a folder
+-- that may be changing, so this Neovim starts without any, says so, and
+-- leaves lazy.nvim alone: an editor with no plugins, for this one session.
+-- Why is in vim.g.autovim_startup_update.unresolved.
+do
+  local ok, report = pcall(function() return require("config.startup_update").at_start() end)
+  vim.g.autovim_startup_update = ok and report or { error = tostring(report) }
+  if ok and type(report) == "table" and report.unresolved then
+    -- one short line: a longer one stops the start at "Press ENTER"
+    local update = require("config.startup_update")
+    local why = tostring(report.unresolved)
+    local own = why == "the update could not be stopped" or why == "what the update started is still running"
+    local another = why == "interrupted" or why == "timed out"
+    update.say_now(
+      own and "AutoVim: started WITHOUT plugins: its own update still runs"
+        or another and "AutoVim: started WITHOUT plugins: another Neovim updates them"
+        or "AutoVim: started WITHOUT plugins (:messages says why)",
+      "WarningMsg",
+      true
+    )
+    -- For a look that could not tell, the whole of it once the editor is up:
+    -- the lock's file and the way out, which no short line holds (it is
+    -- longer than a line, and is to be read). For the other two the short
+    -- line has said it, and nothing more stops the start.
+    if not own and not another then
+      vim.api.nvim_create_autocmd("VimEnter", {
+        once = true,
+        callback = function()
+          vim.schedule(function() vim.notify(update.why_no_plugins(report), vim.log.levels.WARN) end)
+        end,
+      })
+    end
+    return
+  end
+  -- A start that read the plugin folder on the user's own word, without
+  -- knowing whether an update is running, says so once the editor is up.
+  if ok and type(report) == "table" and report.read_on_unknown then
+    vim.api.nvim_create_autocmd("VimEnter", {
+      once = true,
+      callback = function()
+        vim.schedule(function() vim.notify(require("config.startup_update").why_read_on(report), vim.log.levels.WARN) end)
+      end,
+    })
+  end
+end
+
 -- User-owned plugin overrides (NvChad-style). When the user has
 -- placed any spec files under `lua/custom/plugins/`, lazy.nvim
 -- imports them AFTER the stock specs above, so its by-name spec

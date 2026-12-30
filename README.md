@@ -210,6 +210,112 @@ the second run is the v0.3.14 script, which then hard-resets `.git/`
 to match origin. After that single bootstrap, future updates are
 single-shot.
 
+### Plugin releases at startup
+
+AutoVim's own plugins are the ones a stock spec pins with a caret (`version
+= "^0.4.0"`): auto-core, auto-agents, auto-finder, auto-run, AutoDoc, autodb,
+worktree and remote-sync. They are updated inside their pins when Neovim
+starts, so a new patch release needs no `:Lazy update`:
+
+- **Only the first Neovim checks.** With another Neovim open, nothing is
+  checked and nothing changes: every Neovim shares one plugin folder, and
+  new files under a running session would mix old code with new. To take a
+  release, close them all and start again.
+- **Only a session opened on a folder or on nothing** (`nvim`, `nvim .`),
+  with a UI. `nvim file`, a commit message and a headless run skip it.
+- **It costs about a second at that start:** each plugin's checkout and its
+  remote are read at once, and the programs that do the looking (the process
+  list and git) have 2.5 seconds between them. Offline, it gives up and says
+  nothing.
+- **It never crosses a pin.** `^0.4.0` takes `v0.4.x` and never `v0.5.0`.
+  The update is lazy.nvim's own (`:Lazy update <names>`), run by a second,
+  headless Neovim: a plugin's build step runs, and `lazy-lock.json` gets the
+  new commit of each plugin that was updated. That one start waits for the
+  build (autodb's is a Go build), three minutes at most, and says on the
+  last screen line what it is updating. Ctrl-C stops the update. A plugin
+  whose files were not yet changed is tried again at the next start. One
+  whose files were, with its build step cut short, is not: the notice names
+  it, and `:Lazy build <name>` runs its build.
+- **That second Neovim runs nothing of yours.** It is started `--clean`: no
+  `init.lua`, no file under `lua/custom/`, no project's own `.lazy.lua`. It
+  is given only the plugins being updated, loads none of them, and installs
+  nothing that is merely missing.
+- **Each plugin is reported by itself:** updated; failed, when a step of its
+  update ended in an error (a `make build` that fails, say). A failed one is
+  not tried again at the next start: the notice names what to run once the
+  cause is put right, `:Lazy build <name>` when its files are the new
+  release's already; not updated; or not known, when the update was stopped or left no
+  word (a checkout at the new release is not taken for an update on its
+  own). An update that never began (the notice says it did nothing) is not
+  tried again at the next start either: `:Lazy update <name>` takes the
+  release. What the second Neovim printed is kept in `startup-update.log` under
+  `:echo stdpath("state")`, in `autovim/`.
+- **A Neovim that starts while an update is being installed waits for it**,
+  whatever it was opened on, and then loads the plugins the update left.
+  The lock is the operating system's own, on a file beside the plugin
+  folder, held by whatever is writing: it holds when the Neovim that began
+  the update has died, and it is free the moment the writer is gone.
+  A small keeper process holds it too, for as long as anything the update
+  started in its own process group is still running, whichever Neovim is
+  closed or killed meanwhile; the update changes nothing until that keeper
+  has said it holds the lock. A program a build step puts in a session of
+  its own (a daemon) is outside that, and does not keep later starts
+  waiting. Something an update left running in its own group does, for as
+  long as it runs: end it. The keeper itself is a Neovim
+  (`nvim --headless -l …/startup_update_child.lua keep …`) and ends on an
+  ordinary `kill`, which lets the lock go whatever still runs, so that is
+  for when you are sure nothing of the update still writes, whether or not
+  the Neovim that began the update is still open: an update that ended in
+  the middle of a build can leave the build running either way. In a
+  container with no init (its first process collects no ended processes,
+  as with `sleep infinity` and no `--init`), a Neovim closed in the middle
+  of an update leaves its ended update listed for good, and the keeper
+  holding the lock for it: every later start waits and then has no
+  plugins. Give such a container an init (`docker run --init`), or end the
+  keeper once the update's own processes are gone. The keeper does not
+  guess from the process list that nothing is left: it cannot be told from
+  there. If a second Neovim starts between the check and the update, the
+  update is given up for that start.
+- **A Neovim that cannot wait it out starts without plugins**, and says so:
+  when you press Ctrl-C during the wait, or the wait runs out (three and a
+  half minutes) with the update still running, or it cannot tell whether an
+  update is running (the lock's file cannot be opened, say). It is a bare
+  editor for that one session, rather than one that loaded a folder while it
+  was changing. Start it again when the update is done. Once the editor is
+  up it says why in full (`:messages`), with the lock's file by name.
+  **Do not remove the lock's file** to get past this: an update that is
+  running holds its lock through that file, and with the file gone a start
+  reads the folder under it. If the reason never passes, see first that you
+  may read the file (its owner can make it readable). Then, once no Neovim
+  of yours is running at all (`pgrep -a nvim` prints nothing: an update and
+  its lock's keeper are Neovims too), start once with
+  `AUTOVIM_READ_ON_UNKNOWN_LOCK=1`. That start reads on when it cannot
+  tell, says so once it is up, and still waits for a lock it can see is
+  held. It cannot see a holder that the failing look hides, so if an update
+  is running after all it loads a folder that is changing: it is for that
+  one start, not for your shell's profile.
+- **What is installed is the release that was chosen**, by its commit. If
+  the release's tag is taken away between the look and the install, nothing
+  else is installed in its place.
+- A plugin is left alone when its spec names a local folder (`dir`, `dev`),
+  a `commit` or a `tag`, or has a build step that is a `:command` or a
+  function (lazy.nvim loads a plugin to run those). So is any plugin a file
+  under `lua/custom/plugins/` mentions, in whatever way (a comment is
+  enough): your own spec for a plugin means you look after it. A custom
+  spec that puts a plugin's name together at run time is not seen.
+- **A fork is never updated, whatever the spec files say.** A checkout whose
+  `origin` is not the address the stock spec gives (lazy.nvim's default,
+  `https://github.com/<owner>/<name>.git`, or the spec's `url`) is left
+  alone: lazy.nvim's update would delete it and clone the stock plugin in
+  its place. The same repository under another address (`git@github.com:…`)
+  counts as another, as it does to lazy.nvim.
+
+`AUTOVIM_NO_STARTUP_UPDATE=1` in the environment turns it off, and
+`:lua =vim.g.autovim_startup_update` shows what the last start did. It needs
+a Neovim built with LuaJIT (the usual one), and a file system that gives
+file locks: where either is missing no update is made, no start waits, and
+that report says why.
+
 ### Uninstalling
 
 `uninstall.sh` removes AutoVim **and** Neovim. It is deliberately loud about
