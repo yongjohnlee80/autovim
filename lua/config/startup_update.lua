@@ -159,10 +159,28 @@ M._group_gone = function(pgid)
   local ok, _, name = uv.kill(-pgid, 0)
   return ok ~= 0 and name == "ESRCH"
 end
+---One process's line of state, `/proc/<pid>/stat`: its text; or nil and
+---"gone" when there is no such process any more; or nil and another word
+---when it could not be read. A seam.
+---@param pid string
+---@return string? text, string? why
+M._read_stat = function(pid)
+  local fd, _, name = uv.fs_open("/proc/" .. pid .. "/stat", "r", 0)
+  if not fd then return nil, (name == "ENOENT" or name == "ESRCH") and "gone" or (name or "unreadable") end
+  local text, _, rname = uv.fs_read(fd, 4096, 0)
+  uv.fs_close(fd)
+  if not text then return nil, (rname == "ESRCH" or rname == "ENOENT") and "gone" or (rname or "unreadable") end
+  return text
+end
 ---The members of process group pgid that the system lists, each with
----whether it has ended (a process that has ended and that nobody has
----collected yet: it runs nothing, and is listed until its parent collects
----it). Nil where that cannot be read: it is read from /proc, on Linux.
+---whether it has ended: a process that has ended and that nobody has
+---collected yet, with no thread left (it runs nothing, and is listed until
+---its parent collects it). A process whose first thread has ended while
+---another runs shows the same letter and has NOT ended: its thread count
+---says so. Nil where the group cannot be read whole: not on Linux (it is
+---read from /proc), and when any process there could not be read or its
+---line not understood, since that one may be a living member. Only "no
+---such process" is passed over.
 ---@param pgid integer
 ---@return { pid: integer, ended: boolean }[]?
 M._group_members = function(pgid)
@@ -174,14 +192,22 @@ M._group_members = function(pgid)
     local name = uv.fs_scandir_next(dir)
     if not name then break end
     if name:match("^%d+$") then
-      local f = io.open("/proc/" .. name .. "/stat", "r")
-      local text = f and f:read("*a") or ""
-      if f then f:close() end
-      -- "pid (name) state parent group ...": a name may hold anything, a ")" too, so the fields are
-      -- read after the last one
-      local state, group = text:match("^.*%)%s+(%S)%s+%-?%d+%s+(%-?%d+)")
-      if state and tonumber(group) == pgid then
-        members[#members + 1] = { pid = tonumber(name), ended = state == "Z" or state == "X" }
+      local text, why = M._read_stat(name)
+      if not text then
+        if why ~= "gone" then return nil end
+      else
+        -- "pid (name) state parent group ... threads ...": a name may hold anything, a ")" too, so
+        -- the fields are counted after the last one. The 1st is the state, the 3rd the group, the
+        -- 18th the number of threads.
+        local f = {}
+        for field in (text:match("^.*%)%s+(.*)$") or ""):gmatch("%S+") do
+          f[#f + 1] = field
+        end
+        local state, group, threads = f[1], tonumber(f[3]), tonumber(f[18])
+        if not (state and group and threads) then return nil end
+        if group == pgid then
+          members[#members + 1] = { pid = tonumber(name), ended = (state == "Z" or state == "X") and threads == 1 }
+        end
       end
     end
   end
@@ -196,7 +222,7 @@ M._fstat = function(fd) return uv.fs_fstat(fd) end
 
 local function now_ms() return uv.hrtime() / 1e6 end
 
-local looked = {} ---@type table<integer, number>  when each group's members were last read
+local looked = {} ---@type table<integer, { at: number, ended: string? }>  each group's last reading
 
 ---Whether nothing of process group pgid can run any more: the group is
 ---gone (_group_gone), or every member the system still lists has ended and
@@ -206,26 +232,41 @@ local looked = {} ---@type table<integer, number>  when each group's members wer
 ---with it, and a keeper that waited for the group to be gone would hold
 ---the lock until the container is started again.
 ---
----A group is read member by member at most once in ENDED_LOOK_MS (it is
----every process of the system that is read), and "all ended" is believed
----only when two readings in a row say so: one reading can miss a process
----born while it was made. A group with no member listed, though the system
----says it is there, has shown nothing, and counts as still there.
+---The lock is let go on this, so it is believed only on evidence that
+---leaves no room: a reading in which every member has ended and has no
+---thread left (_group_members), and the reading before it, a look's time
+---earlier (ENDED_LOOK_MS), naming the very same members. One reading can
+---miss a process born while it was made, and a worker can start another
+---and end; a group that still changes is not over. A group with no member
+---listed though the system says it is there, a member that has not ended,
+---and a reading that is not whole each show nothing, and the group counts
+---as still there. A group is read at most once in ENDED_LOOK_MS: a
+---reading is every process of the system.
 ---@param pgid integer
 ---@return boolean
 function M.group_over(pgid)
   if M._group_gone(pgid) then return true end
   local now = now_ms()
-  if looked[pgid] and now - looked[pgid] < M.ENDED_LOOK_MS then return false end
-  looked[pgid] = now
-  for _ = 1, 2 do
-    local members = M._group_members(pgid)
-    if not members or #members == 0 then return false end
+  local last = looked[pgid]
+  if last and now - last.at < M.ENDED_LOOK_MS then return false end
+  local members = M._group_members(pgid)
+  local ended ---@type string?  the members of a group all of which have ended, as one word
+  if members and #members > 0 then
+    local pids = {}
     for _, m in ipairs(members) do
-      if not m.ended then return false end
+      if not m.ended then
+        pids = nil
+        break
+      end
+      pids[#pids + 1] = m.pid
+    end
+    if pids then
+      table.sort(pids)
+      ended = table.concat(pids, ",")
     end
   end
-  return true
+  looked[pgid] = { at = now, ended = ended }
+  return ended ~= nil and last ~= nil and last.ended == ended
 end
 
 ---The environment git is run in: as lazy.nvim runs it, so a remote that would
@@ -1635,6 +1676,21 @@ function M.keeper_command(lazy_root, pgid)
   return { vim.v.progpath, "--clean", "--headless", "-l", M.child_script(), "keep", M.lock_file(lazy_root), tostring(pgid) }
 end
 
+---Say the keeper's word on the descriptor it was handed for it, once, and
+---close that descriptor. The word is written only into a pipe, and into no
+---other file that happens to be open there. The descriptor is closed
+---whatever it is, and when it could not be asked what it is: an end of the
+---pipe left open here would keep the second Neovim waiting for a word that
+---is not coming, where it should read the pipe's end and stop. A reader
+---that is gone already makes no difference to the keeping.
+---@param fd integer
+---@param pgid integer
+function M.say_word(fd, pgid)
+  local st = M._fstat(fd)
+  if st and st.type == "fifo" then pcall(uv.fs_write, fd, keepers_word(pgid), -1) end
+  pcall(uv.fs_close, fd)
+end
+
 ---What the lock's keeper does (startup_update_child.lua calls it for "keep",
 ---the lock's file, a process group's id): it holds the lock it was handed,
 ---as the second Neovim does and by the same check, says so on WORD_FD
@@ -1653,13 +1709,7 @@ function M.keeper_main(a)
   local lock_path, pgid = a[2], tonumber(a[3])
   if not (lock_path and pgid and pgid > 1) then return 4 end
   if not handed_the_lock(lock_path) then return 7 end
-  -- its word, once, and its end of the pipe is closed: a reader that is
-  -- gone already makes no difference to the keeping
-  local st = M._fstat(M.WORD_FD)
-  if st and st.type == "fifo" then -- the pipe it was handed, and no other file that happens to be open there
-    pcall(uv.fs_write, M.WORD_FD, keepers_word(pgid), -1)
-    pcall(uv.fs_close, M.WORD_FD)
-  end
+  M.say_word(M.WORD_FD, pgid)
   -- It waits with the loop running (and not asleep in the system): a
   -- signal sent to end it (SIGTERM, at a logout or by hand) is then taken,
   -- and ends it as it ends any Neovim.
@@ -1865,7 +1915,7 @@ function M.run(o)
     elseif not complete then
       local said = {
         ["exit 4"] = "it was asked for a plugin that is not one of AutoVim's own",
-        ["exit 7"] = "it did nothing: it was not handed the lock, the lock's keeper did not say that it holds the lock, or the Neovim that started it was gone",
+        ["exit 7"] = "it did nothing: it was not handed the lock, the lock's keeper did not say that it holds the lock, or the Neovim that started it was gone. It is not tried again at the next start: :Lazy update takes the release",
       }
       errs[#errs + 1] = (type(result) == "table" and type(result.why) == "string") and result.why
         or said[how]

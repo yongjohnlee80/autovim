@@ -246,7 +246,9 @@ starts, so a new patch release needs no `:Lazy update`:
   cause is put right, `:Lazy build <name>` when its files are the new
   release's already; not updated; or not known, when the update was stopped or left no
   word (a checkout at the new release is not taken for an update on its
-  own). What the second Neovim printed is kept in `startup-update.log` under
+  own). An update that never began (the notice says it did nothing) is not
+  tried again at the next start either: `:Lazy update <name>` takes the
+  release. What the second Neovim printed is kept in `startup-update.log` under
   `:echo stdpath("state")`, in `autovim/`.
 - **A Neovim that starts while an update is being installed waits for it**,
   whatever it was opened on, and then loads the plugins the update left.
@@ -262,7 +264,9 @@ starts, so a new patch release needs no `:Lazy update`:
   long as it runs: end it. The keeper itself is a Neovim
   (`nvim --headless -l …/startup_update_child.lua keep …`) and ends on an
   ordinary `kill`, which lets the lock go whatever still runs, so that is
-  for when you are sure nothing of the update still writes. If a second Neovim starts between the check and the update, the
+  for when you are sure nothing of the update still writes, whether or not
+  the Neovim that began the update is still open: an update that ended in
+  the middle of a build can leave the build running either way. If a second Neovim starts between the check and the update, the
   update is given up for that start.
 - **A Neovim that cannot wait it out starts without plugins**, and says so:
   when you press Ctrl-C during the wait, or the wait runs out (three and a
