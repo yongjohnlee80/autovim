@@ -172,19 +172,53 @@ M._read_stat = function(pid)
   if not text then return nil, (rname == "ESRCH" or rname == "ENOENT") and "gone" or (rname or "unreadable") end
   return text
 end
+---Whether /proc lists every process to this one, read from the text of
+---/proc/self/mountinfo: false when /proc is mounted to hide the processes
+---of other users (hidepid, at any value but 0 or off), true when it is
+---mounted without that, nil when the text has no line for /proc.
+---@param mountinfo string
+---@return boolean?
+function M.proc_shows_all(mountinfo)
+  local found
+  for line in mountinfo:gmatch("[^\n]+") do
+    -- "id parent major:minor root point options ... - type source options"
+    local point, options, kind, more = line:match("^%S+%s+%S+%s+%S+%s+%S+%s+(%S+)%s+(%S+).-%s%-%s(%S+)%s+%S+%s+(%S+)")
+    if point == "/proc" and kind == "proc" then
+      found = true
+      for _, o in ipairs({ options, more }) do
+        local hide = ("," .. o .. ","):match(",hidepid=([^,]*),")
+        if hide and hide ~= "0" and hide ~= "off" then return false end
+      end
+    end
+  end
+  return found
+end
+---Whether /proc lists every process to this one (proc_shows_all, of the
+---mounts as they are now); nil when that cannot be read. A seam.
+---@return boolean?
+M._proc_shows_all = function()
+  local f = io.open("/proc/self/mountinfo", "r")
+  if not f then return nil end
+  local text = f:read("*a") or ""
+  f:close()
+  return M.proc_shows_all(text)
+end
 ---The members of process group pgid that the system lists, each with
 ---whether it has ended: a process that has ended and that nobody has
 ---collected yet, with no thread left (it runs nothing, and is listed until
 ---its parent collects it). A process whose first thread has ended while
 ---another runs shows the same letter and has NOT ended: its thread count
 ---says so. Nil where the group cannot be read whole: not on Linux (it is
----read from /proc), and when any process there could not be read or its
----line not understood, since that one may be a living member. Only "no
+---read from /proc); where /proc hides the processes of other users, or it
+---cannot be told whether it does (a member that runs as another user would
+---not be listed at all); and when any process there could not be read or
+---its line not understood, since that one may be a living member. Only "no
 ---such process" is passed over.
 ---@param pgid integer
 ---@return { pid: integer, ended: boolean }[]?
 M._group_members = function(pgid)
   if uv.os_uname().sysname ~= "Linux" then return nil end
+  if M._proc_shows_all() ~= true then return nil end
   local dir = uv.fs_scandir("/proc")
   if not dir then return nil end
   local members = {}

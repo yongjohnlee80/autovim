@@ -1715,6 +1715,23 @@ os.exit(0)
       eq("a living member whose line cannot be read: no reading, and the group is not over; nor when its line is not understood",
         { unread, first, second, not_understood }, { nil, false, false, nil })
       eq("only a process that is no longer there is passed over", { #without, without[1] and without[1].ended }, { 1, true })
+      -- … and /proc must list every process. Where it is mounted to hide the processes of other
+      -- users, a member that runs as another user is not listed at all, and nothing fails to be read.
+      local shows_all = M._proc_shows_all
+      M._proc_shows_all = function() return false end
+      local hidden = M._group_members(leader)
+      M._proc_shows_all = function() return nil end
+      local untold = M._group_members(leader)
+      M._proc_shows_all = shows_all
+      eq("where /proc hides processes, or it cannot be told whether it does, there is no reading; here it shows them all",
+        { hidden, untold, M._proc_shows_all() }, { nil, nil, true })
+      local plain = "26 30 0:24 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
+      eq("how /proc is mounted, read from the mounts: plain, hidepid=0 and hidepid=off show all; hidepid=2, hidepid=invisible and hidepid=1 do not; one mount that hides among two is enough; no /proc, no answer",
+        { M.proc_shows_all(plain), M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=0\n")), M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=off\n")),
+          M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=2\n")), M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=invisible\n")),
+          M.proc_shows_all(plain:gsub("relatime", "relatime,hidepid=1")), M.proc_shows_all(plain .. plain:gsub("proc rw\n", "proc rw,hidepid=2,gid=5\n")),
+          M.proc_shows_all("21 26 0:20 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n") },
+        { true, true, true, false, false, false, false })
       uv.kill(-leader, "sigkill")
       if lh and not lh:is_closing() then lh:close() end
       -- A process whose FIRST thread has ended while another runs: the system shows the same letter
