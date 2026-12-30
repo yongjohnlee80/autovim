@@ -1603,52 +1603,8 @@ os.exit(0)
     eq("a keeper with a file that is no pipe where its word would go: it keeps and ends as ever, and writes nothing into that file", { kcode, read(bystander) }, { 0, "" })
   end
   do -- A group of which only ended processes are left, which nobody collects (a container whose first
-    -- process is no init): the system says the group is there, and nothing of it can run any more.
-    local gone_as_it_is, members_as_it_is, look_ms = M._group_gone, M._group_members, M.ENDED_LOOK_MS
-    local readings = 0
-    M._group_gone = function() return false end -- the system says each of these groups is there
-    M.ENDED_LOOK_MS = 0 -- for the rule itself: every asking is a reading
-    local function listed(...)
-      local answers, n = { ... }, 0
-      M._group_members = function()
-        readings = readings + 1
-        n = math.min(n + 1, #answers)
-        return answers[n] or nil
-      end
-    end
-    local ended, other, living = { pid = 11, ended = true }, { pid = 13, ended = true }, { pid = 12, ended = false }
-    listed({ ended, other })
-    eq("a group that is there, every member of it ended: over once two readings name the same members, and not at the first",
-      { M.group_over(900001), M.group_over(900001), readings }, { false, true, 2 })
-    listed({ ended, living })
-    eq("one with a member that has not ended is not over, however often it is read", { M.group_over(900002), M.group_over(900002) }, { false, false })
-    listed({ ended }, { ended, other }, { ended, other })
-    eq("ended members that are not the same from one reading to the next (a worker started another and ended): not over until two readings agree",
-      { M.group_over(900003), M.group_over(900003), M.group_over(900003) }, { false, false, true })
-    listed({ ended }, { ended, living }, { ended })
-    eq("all ended, then a living member, then all ended: the two readings that agree are not one after the other, and it is not over",
-      { M.group_over(900007), M.group_over(900007), M.group_over(900007) }, { false, false, false })
-    listed({})
-    eq("a group that is there with no member listed has shown nothing: not over", { M.group_over(900004), M.group_over(900004) }, { false, false })
-    listed(false)
-    eq("and where the group cannot be read whole, only a group that is gone is over", { M.group_over(900005), M.group_over(900005) }, { false, false })
-    listed({ ended }, false, { ended })
-    eq("a reading that is not whole between two that agree: not over", { M.group_over(900008), M.group_over(900008), M.group_over(900008) }, { false, false, false })
-    M.ENDED_LOOK_MS = look_ms
-    listed({ ended })
-    readings = 0
-    local first_asked, asked_again = M.group_over(900006), M.group_over(900006)
-    eq("a group is read member by member no more than once in its time, however often it is asked about", { first_asked, asked_again, readings }, { false, false, 1 })
-    M._group_gone, M._group_members = gone_as_it_is, members_as_it_is
-    ---Ask twice about a group, a look's time apart (a short one, for this process alone).
-    local function asked_twice(pgid)
-      M.ENDED_LOOK_MS = 50
-      local first = M.group_over(pgid)
-      vim.wait(150, function() return false end, 50)
-      local second = M.group_over(pgid)
-      M.ENDED_LOOK_MS = look_ms
-      return first, second
-    end
+    -- process is no init). To the system the group is there, and nothing read from the process list
+    -- can prove that nothing else of it runs: the keeper holds the lock until the group is gone.
     ---A keeper started with the lock this process holds, for a group; this process then lets go.
     local function keeper_for(pgid)
       ok("this process takes the lock", M.lock(lazy_root))
@@ -1661,83 +1617,36 @@ os.exit(0)
       if k.code == nil and k.pid then uv.kill(k.pid, "sigkill") end
       if k.handle and not k.handle:is_closing() then k.handle:close() end
     end
+    ---The letter the system shows for a process, and how many threads it says it has.
+    local function shown(pid)
+      local f = io.open("/proc/" .. pid .. "/stat", "r")
+      local text = f and f:read("*a") or ""
+      if f then f:close() end
+      local fields = {}
+      for field in (text:match("^.*%)%s+(.*)$") or ""):gmatch("%S+") do
+        fields[#fields + 1] = field
+      end
+      return fields[1], tonumber(fields[18])
+    end
     if uv.os_uname().sysname == "Linux" then
-      -- a REAL one: a process that leads a session of its own and ends, under a parent that collects nothing
+      -- a process that leads a session of its own and ends, under a parent that collects nothing
       local zfile = sandbox .. "/ended-and-not-collected.pid"
       vim.fn.delete(zfile)
       -- (the sandbox's path has nothing in it that a shell reads: it is written as it is, inside the quotes)
       local uncollecting = vim.system({ "sh", "-c", "setsid sh -c 'echo $$ > " .. zfile .. "' & exec sleep 120" })
       vim.wait(10000, function() return tonumber(vim.trim(read(zfile) or "")) ~= nil end, 20)
-      local z = tonumber(vim.trim(read(zfile) or ""))
-      local function its_members() return z and M._group_members(z) or nil end
-      vim.wait(5000, function()
-        local m = its_members() or {}
-        return #m == 1 and m[1].ended
-      end, 20)
-      local first, second = asked_twice(z or 1)
-      eq("a REAL group whose one member has ended and is not collected: the system says the group is there, its member is listed as ended, and it is over at the second reading",
-        { z and M._group_gone(z), its_members(), first, second }, { false, { { pid = z, ended = true } }, false, true })
-      -- the keeper lets go for such a group, the lock in its hand
-      local k = keeper_for(z or 1)
+      local z = tonumber(vim.trim(read(zfile) or "")) or 1
+      vim.wait(5000, function() return (shown(z)) == "Z" end, 20)
+      local k = keeper_for(z)
+      vim.wait(3000, function() return k.code ~= nil end, 50)
+      eq("a REAL group whose one member has ended and is not collected: the system shows it ended and says the group is there, and a keeper for it holds the lock",
+        { (shown(z)), M._group_gone(z), k.code, (M.look(lazy_root)) }, { "Z", false, nil, "held" })
+      uncollecting:kill(9) -- its parent ends, and the ended process is collected at last
       vim.wait(15000, function() return k.code ~= nil end, 20)
-      eq("a keeper whose group has only that ended member left lets go, though the system says the group is there",
-        { k.code, z and M._group_gone(z), (M.look(lazy_root)) }, { 0, false, "free" })
+      eq("when that process is collected the group is gone, and the keeper lets go", { k.code, M._group_gone(z), (M.look(lazy_root)) }, { 0, true, "free" })
       done_with(k)
-      uncollecting:kill(9)
-      -- the control: an ended member beside a living one. The group's leader lives and collects nothing.
-      local lh, leader = uv.spawn("sh", { args = { "-c", "sleep 0.2 & exec sleep 120" }, detached = true }, function() end)
-      vim.wait(5000, function()
-        local m = M._group_members(leader) or {}
-        return #m == 2 and (m[1].ended or m[2].ended)
-      end, 20)
-      local both = M._group_members(leader) or {}
-      first, second = asked_twice(leader)
-      eq("the control: a REAL group with an ended member and a living one is not over",
-        { #both, #both == 2 and (both[1].ended ~= both[2].ended), first, second }, { 2, true, false, false })
-      -- A reading must be whole. The living member's line cannot be read, or is not understood:
-      -- there is then no reading at all, where leaving that member out would show ended members only.
-      local read_stat = M._read_stat
-      M._read_stat = function(pid)
-        if tonumber(pid) == leader then return nil, "EIO" end
-        return read_stat(pid)
-      end
-      local unread = M._group_members(leader)
-      first, second = asked_twice(leader)
-      M._read_stat = function(pid)
-        if tonumber(pid) == leader then return "not a line of state" end
-        return read_stat(pid)
-      end
-      local not_understood = M._group_members(leader)
-      M._read_stat = function(pid)
-        if tonumber(pid) == leader then return nil, "gone" end
-        return read_stat(pid)
-      end
-      local without = M._group_members(leader) or {}
-      M._read_stat = read_stat
-      eq("a living member whose line cannot be read: no reading, and the group is not over; nor when its line is not understood",
-        { unread, first, second, not_understood }, { nil, false, false, nil })
-      eq("only a process that is no longer there is passed over", { #without, without[1] and without[1].ended }, { 1, true })
-      -- … and /proc must list every process. Where it is mounted to hide the processes of other
-      -- users, a member that runs as another user is not listed at all, and nothing fails to be read.
-      local shows_all = M._proc_shows_all
-      M._proc_shows_all = function() return false end
-      local hidden = M._group_members(leader)
-      M._proc_shows_all = function() return nil end
-      local untold = M._group_members(leader)
-      M._proc_shows_all = shows_all
-      eq("where /proc hides processes, or it cannot be told whether it does, there is no reading; here it shows them all",
-        { hidden, untold, M._proc_shows_all() }, { nil, nil, true })
-      local plain = "26 30 0:24 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
-      eq("how /proc is mounted, read from the mounts: plain, hidepid=0 and hidepid=off show all; hidepid=2, hidepid=invisible and hidepid=1 do not; one mount that hides among two is enough; no /proc, no answer",
-        { M.proc_shows_all(plain), M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=0\n")), M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=off\n")),
-          M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=2\n")), M.proc_shows_all(plain:gsub("proc rw\n", "proc rw,hidepid=invisible\n")),
-          M.proc_shows_all(plain:gsub("relatime", "relatime,hidepid=1")), M.proc_shows_all(plain .. plain:gsub("proc rw\n", "proc rw,hidepid=2,gid=5\n")),
-          M.proc_shows_all("21 26 0:20 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n") },
-        { true, true, true, false, false, false, false })
-      uv.kill(-leader, "sigkill")
-      if lh and not lh:is_closing() then lh:close() end
       -- A process whose FIRST thread has ended while another runs: the system shows the same letter
-      -- as for an ended process, and the other thread writes. It has not ended, and no lock is let go for it.
+      -- as for an ended process, and the other thread writes. No lock is let go for it.
       if vim.fn.executable("python3") == 1 then
         local prog, its_pid, late = sandbox .. "/main-thread-ends.py", sandbox .. "/main-thread-ended.pid", sandbox .. "/written-after-the-main-thread-ended"
         write(prog, [[
@@ -1757,21 +1666,22 @@ ctypes.CDLL(None).pthread_exit(None)
 ]])
         vim.fn.delete(its_pid)
         vim.fn.delete(late)
-        local holds = vim.system({ "sh", "-c", "setsid python3 " .. prog .. " " .. late .. " " .. its_pid .. " 5 & exec sleep 120" })
+        local holds = vim.system({ "sh", "-c", "setsid python3 " .. prog .. " " .. late .. " " .. its_pid .. " 4 & exec sleep 120" })
         vim.wait(10000, function() return tonumber(vim.trim(read(its_pid) or "")) ~= nil end, 20)
         local t = tonumber(vim.trim(read(its_pid) or "")) or 1
-        local function letter() return ((M._read_stat(tostring(t))) or ""):match("^.*%)%s+(%S)") end
-        vim.wait(3000, function() return letter() == "Z" end, 20)
-        local shown, members = letter(), M._group_members(t)
-        first, second = asked_twice(t)
-        eq("a REAL process whose first thread has ended while another runs: the system shows Z for it, it has not ended, and its group is not over",
-          { shown, members, first, second, read(late) }, { "Z", { { pid = t, ended = false } }, false, false })
+        vim.wait(3000, function() return (shown(t)) == "Z" end, 20)
+        local letter, threads = shown(t)
         local kt = keeper_for(t)
-        vim.wait(20000, function() return kt.code ~= nil end, 20)
-        eq("a keeper for that group holds the lock until that thread has written and the process is gone: when it lets go, the write is there",
-          { kt.code, read(late), (M.look(lazy_root)) }, { 0, "late\n", "free" })
-        done_with(kt)
+        vim.wait(2000, function() return kt.code ~= nil end, 50)
+        eq("a REAL process whose first thread has ended while another runs: the system shows Z for it, with two threads, and a keeper for its group holds the lock",
+          { letter, threads, kt.code, (M.look(lazy_root)), read(late) }, { "Z", 2, nil, "held" })
+        vim.wait(10000, function() return read(late) ~= nil end, 50)
+        vim.wait(1500, function() return kt.code ~= nil end, 50)
+        eq("that thread writes, and the process ends and is not collected: the keeper holds on", { read(late), kt.code, (M.look(lazy_root)) }, { "late\n", nil, "held" })
         holds:kill(9)
+        vim.wait(15000, function() return kt.code ~= nil end, 20)
+        eq("and lets go when it is collected", { kt.code, (M.look(lazy_root)) }, { 0, "free" })
+        done_with(kt)
       end
     end
     do -- the keeper's word is written into a pipe alone, and its descriptor is closed whatever it could ask
@@ -2023,41 +1933,25 @@ do
   ok("and is free when the worker is gone", vim.wait(8000, function() return (M.look(lazy_root)) == "free" end, 20), (M.look(lazy_root)))
   said()
 
-  -- A second Neovim that has ended, its group still there to the system with only ended members
-  -- left (nobody collects them): the update is over, and this start goes on.
-  do
-    local gone_as_it_is, members_as_it_is, look_ms = M._group_gone, M._group_members, M.ENDED_LOOK_MS
-    M._group_gone = function() return false end
-    M._group_members = function() return { { pid = started or 1, ended = true } } end
-    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS, M.ENDED_LOOK_MS = 400, 200, 300, 50
-    stand_in(leaves(plug_done) .. "; exit 0")
-    ok("this process takes the lock", M.lock(lazy_root))
-    result, how, left = M.update({ { name = "plug" } }, config, lazy_root)
-    M.unlock()
-    M._group_gone, M._group_members, M.ENDED_LOOK_MS = gone_as_it_is, members_as_it_is, look_ms
-    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS = limit, grace, group_grace
-    eq("an update whose group is still there with only ended members left: it is over, and nothing of it is taken for running",
-      { type(result) == "table" and result.complete, how, left }, { true, "exit 0", nil })
-    ok("and the lock is free: the keeper sees the group gone", vim.wait(5000, function() return (M.look(lazy_root)) == "free" end, 20), (M.look(lazy_root)))
-  end
-
   -- The second Neovim has ended well, and a worker of its build is a process whose first thread has
   -- ended while another is still to write (the system shows such a process as it shows an ended
   -- one). This start does not read the folder, the lock is held, and it is let go after the write.
   if uv.os_uname().sysname == "Linux" and there(sandbox .. "/main-thread-ends.py") then
-    local late, its_pid, look_ms = sandbox .. "/written-by-a-thread-of-the-build", sandbox .. "/build-worker.pid", M.ENDED_LOOK_MS
+    local late, its_pid = sandbox .. "/written-by-a-thread-of-the-build", sandbox .. "/build-worker.pid"
     vim.fn.delete(late)
     vim.fn.delete(its_pid)
-    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS, M.ENDED_LOOK_MS = 400, 200, 600, 50
+    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS = 400, 200, 600
     stand_in("python3 " .. sandbox .. "/main-thread-ends.py " .. late .. " " .. its_pid .. " 6 3>&- 4>&- > /dev/null 2>&1 & " .. leaves(plug_done) .. "; exit 0")
     untried()
     r = M.run({ wanted = first, alone = true })
-    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS, M.ENDED_LOOK_MS = limit, grace, group_grace, look_ms
+    M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS, M.GROUP_GRACE_MS = limit, grace, group_grace
     local worker = tonumber(vim.trim(read(its_pid) or ""))
     eq("an update that ended well with a worker whose first thread has ended and whose other thread is still to write: this start is told not to read the plugin folder, and the lock is held",
       { r.ended, r.unresolved, read(late), M.lock_fd(), (M.look(lazy_root)) }, { "exit 0", "what the update started is still running", nil, nil, "held" })
-    ok("the worker is such a process: the system shows Z for it, and it has more than one thread",
-      worker ~= nil and ((M._read_stat(tostring(worker))) or ""):match("^.*%)%s+(%S)") == "Z", { worker, worker and M._read_stat(tostring(worker)) })
+    local stat = worker and io.open("/proc/" .. worker .. "/stat", "r")
+    local line = stat and stat:read("*a") or ""
+    if stat then stat:close() end
+    ok("the worker is such a process: the system shows Z for it", line:match("^.*%)%s+(%S)") == "Z", { worker, line })
     ok("the lock is let go only after that thread has written", vim.wait(20000, function() return (M.look(lazy_root)) == "free" end, 20) and read(late) == "late\n",
       { (M.look(lazy_root)), read(late) })
     said()

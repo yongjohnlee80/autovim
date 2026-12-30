@@ -266,7 +266,15 @@ starts, so a new patch release needs no `:Lazy update`:
   ordinary `kill`, which lets the lock go whatever still runs, so that is
   for when you are sure nothing of the update still writes, whether or not
   the Neovim that began the update is still open: an update that ended in
-  the middle of a build can leave the build running either way. If a second Neovim starts between the check and the update, the
+  the middle of a build can leave the build running either way. In a
+  container with no init (its first process collects no ended processes,
+  as with `sleep infinity` and no `--init`), a Neovim closed in the middle
+  of an update leaves its ended update listed for good, and the keeper
+  holding the lock for it: every later start waits and then has no
+  plugins. Give such a container an init (`docker run --init`), or end the
+  keeper once the update's own processes are gone. The keeper does not
+  guess from the process list that nothing is left: it cannot be told from
+  there. If a second Neovim starts between the check and the update, the
   update is given up for that start.
 - **A Neovim that cannot wait it out starts without plugins**, and says so:
   when you press Ctrl-C during the wait, or the wait runs out (three and a
