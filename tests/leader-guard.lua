@@ -462,9 +462,22 @@ do
   ok("macro recording active", macro_active == true)
   ok("no repair during macro recording", rep_macro.repaired == false, vim.json.encode(rep_macro))
   lua([[ vim.cmd.normal("q") ]])
-  settle(50)
-  local rep_after = lua_str([[ require("utils.leader_guard").repair().repaired ]])
-  ok("repair proceeds after recording ends", rep_after == true)
+  -- which-key puts its own trigger back a moment after a recording ends. A repair asked for just
+  -- then finds the trigger there and has nothing to rebuild, which is right, and is not what this
+  -- cell is about. So that moment is let pass, and the trigger is broken once more with nothing
+  -- recording: the repair below is then the one thing that can bring it back.
+  vim.wait(1000, function()
+    return lua_str([[ require("utils.leader_guard").check().healthy ]]) == true
+  end, 20)
+  settle(150)
+  break_trigger()
+  local rep_after = lua_str([[
+    (function()
+      local rep = require("utils.leader_guard").repair()
+      return { repaired = rep.repaired, healthy = rep.healthy, reason = rep.reason }
+    end)()
+  ]])
+  ok("repair proceeds after recording ends", rep_after.repaired == true and rep_after.healthy == true, vim.json.encode(rep_after))
 end
 
 -- ── [4] coalescing & idempotence ──────────────────────────────────────────
