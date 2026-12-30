@@ -840,19 +840,21 @@ do
     ---The real second Neovim, started with the lock this process holds as its descriptor 3. On its
     ---descriptor 4: nothing (`pipe` false), or the reading end of a pipe into which `say` is written
     ---(when there is something to say), and whose other end is then closed unless `keep_open`.
+    ---`say` may be a function of the second Neovim's pid; `fd` is what it is handed as descriptor 3
+    ---(the lock this process holds, unless another is given).
     ---What became of it ({ its code, its result, the checkout, the note in its scratch folder }), and how long it took.
-    local function begun_with(pipe, say, keep_open, time)
+    local function begun_with(pipe, say, keep_open, time, fd)
       ok("this process takes the lock", M.lock(lazy_root))
       os.remove(M.result_file())
       local argv, code = M.update_command(config, lazy_root, one, "a-token"), nil
       if time then argv[11] = tostring(time) end
       local p = pipe and assert(uv.pipe()) or {}
-      local stdio = { nil, nil, nil, M.lock_fd() }
+      local stdio = { nil, nil, nil, fd or M.lock_fd() }
       if p.read then stdio[5] = p.read end -- (set apart: a list that ends in nil has no sure length)
       local t = now_ms()
-      local handle = real_spawn(argv[1], { args = vim.list_slice(argv, 2), stdio = stdio, detached = true }, function(c) code = c end)
+      local handle, pid = real_spawn(argv[1], { args = vim.list_slice(argv, 2), stdio = stdio, detached = true }, function(c) code = c end)
       if p.read then uv.fs_close(p.read) end
-      if say then uv.fs_write(p.write, say, -1) end
+      if say then uv.fs_write(p.write, type(say) == "function" and say(pid) or say, -1) end
       if p.write and not keep_open then
         uv.fs_close(p.write)
         p.write = nil
@@ -872,6 +874,12 @@ do
     local silent, took = begun_with(true, nil, true, 700)
     eq("a pipe on which nothing is said and which stays open: 7, and nothing changed", silent, nothing)
     ok("after the time it is given for the word (its own time, where that is the shorter), and no longer", took >= 650 and took < 9000, took)
+    -- … and the word alone begins nothing: the keeper's very word for its own group, and in its hand
+    -- another open file of the lock's, through which the lock is not had
+    local another = assert(uv.fs_open(M.lock_file(lazy_root), "a+", 384))
+    eq("the keeper's very word, and another open file of the lock's in its hand in place of the lock: 7, and nothing changed",
+      (begun_with(true, function(pid) return ("kept %d\n"):format(pid) end, false, nil, another)), nothing)
+    uv.fs_close(another)
   end
 
   -- its starter gone before it began (it is told a pid that is not its parent's)
@@ -1552,6 +1560,33 @@ os.exit(0)
     for _, h in ipairs({ sleeper, kh }) do
       if h and not h:is_closing() then h:close() end
     end
+    -- a keeper handed another open file of the lock's, and not the lock: it holds nothing, so it says nothing
+    do
+      local watched, watched_pid = uv.spawn("sleep", { args = { "60" }, detached = true }, function() end)
+      ok("this process takes the lock", M.lock(lazy_root))
+      local another = assert(uv.fs_open(M.lock_file(lazy_root), "a+", 384))
+      local p2 = assert(uv.pipe())
+      local argv2, code2 = M.keeper_command(lazy_root, watched_pid), nil
+      local h2 = real_spawn(argv2[1], { args = vim.list_slice(argv2, 2), stdio = { nil, nil, nil, another, p2.write }, detached = true }, function(c) code2 = c end)
+      uv.fs_close(p2.write)
+      uv.fs_close(another)
+      local said2, over2 = "", false
+      local rp2 = uv.new_pipe(false)
+      rp2:open(p2.read)
+      rp2:read_start(function(_, data)
+        if data then said2 = said2 .. data else over2 = true end
+      end)
+      vim.wait(20000, function() return over2 and code2 ~= nil end, 20)
+      rp2:close()
+      M.unlock()
+      eq("a keeper handed another open file of the lock's in place of the lock: it ends with 7, and its end of the pipe closes with nothing said",
+        { said2, over2, code2 }, { "", true, 7 })
+      uv.kill(-watched_pid, "sigkill")
+      vim.wait(5000, function() return code2 ~= nil end, 20)
+      for _, h in ipairs({ watched, h2 }) do
+        if h and not h:is_closing() then h:close() end
+      end
+    end
     -- what is open on that descriptor and is no pipe is not written to: a keeper says its word to
     -- the one it was started to tell, and into no file that happens to be open there
     local bystander = sandbox .. "/open-where-the-word-goes"
@@ -1750,6 +1785,8 @@ do
   eq("the lock is held still, by the one that could not be stopped", { M.lock_fd(), locked(lazy_root) }, { nil, true })
   real_kill(-started, "sigkill")
   ok("and is free when that one is gone", vim.wait(5000, function() return not locked(lazy_root) end, 20))
+  ok("and that one is collected by this process, which had given up waiting for it: no ended process stays listed for as long as this Neovim lives",
+    vim.wait(5000, function() return gone(started) end, 20), started)
   eq("the plugin is where it was", head(), sh({ "git", "-C", work, "rev-parse", "v0.1.8^{commit}" }))
   said()
   M.UPDATE_TIMEOUT_MS, M.STOP_GRACE_MS = limit, grace
@@ -1913,11 +1950,11 @@ do
     local pipe_as_it_is, n_before = M._pipe, spawns
     M._pipe = function() return nil, "no pipe today" end
     ok("this process takes the lock", M.lock(lazy_root))
-    local no_pipe, no_pipe_how = M.update({ { name = "plug" } }, config, lazy_root)
+    local asked, no_pipe, no_pipe_how = pcall(M.update, { { name = "plug" } }, config, lazy_root)
     M.unlock()
     M._pipe = pipe_as_it_is
-    eq("with no pipe for the keeper's word there is no update, and nothing is started",
-      { no_pipe, no_pipe_how, spawns - n_before }, { nil, "it was not started: no pipe could be made for the keeper's word", 0 })
+    eq("with no pipe for the keeper's word there is no update, nothing is started, and nothing is raised",
+      { asked, no_pipe, no_pipe_how, spawns - n_before }, { true, nil, "it was not started: no pipe could be made for the keeper's word", 0 })
   end
   M.update_command = real_update_command
 
