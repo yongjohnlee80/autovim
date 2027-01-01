@@ -431,6 +431,10 @@ run_lazy_sync() {
   fi
   log "Running 'Lazy! sync' so plugin versions catch up with the new lockfile"
   nvim --headless "+Lazy! sync" +qa 2>/dev/null || warn "Lazy sync exited non-zero — finish interactively on next nvim launch."
+  # nvim-treesitter builds its parsers in the background, and +qa above ends that:
+  # a second run builds what is left, and waits.
+  nvim --headless "+lua require('utils.stale_parsers').wait()" +qa 2>/dev/null \
+    || warn "Treesitter parsers not rebuilt — the next nvim launch does it."
 }
 
 run_lazy_update_family() {

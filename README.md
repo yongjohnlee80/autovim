@@ -316,6 +316,15 @@ a Neovim built with LuaJIT (the usual one), and a file system that gives
 file locks: where either is missing no update is made, no start waits, and
 that report says why.
 
+### Treesitter parsers after an update
+
+A plugin update changes nvim-treesitter's queries at once and builds its
+parsers afterwards, in the background. If Neovim is closed before that ends,
+the old parsers stay beside the new queries, and highlighting, or every `:`
+in the command line, shows a "Query error". AutoVim looks for this at each
+start, builds the parsers that are behind, and says so; restart Neovim once
+when it tells you they are built. `update.sh` waits for them.
+
 ### Uninstalling
 
 `uninstall.sh` removes AutoVim **and** Neovim. It is deliberately loud about
