@@ -34,12 +34,15 @@ function M.stale()
   if not (ok and ok_parsers and config.get_install_dir) then
     return {}
   end
+  -- The user's own changes to the table (a parser pinned to a revision, say), as update() applies them.
+  pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "TSUpdate" })
   local built, info = config.get_install_dir("parser"), config.get_install_dir("parser-info")
   local langs = {}
   for name in vim.fs.dir(built) do
     local lang = name:match("^(.+)%.so$")
     local want = lang and parsers[lang] and vim.tbl_get(parsers[lang], "install_info", "revision")
-    if want and read(vim.fs.joinpath(info, lang .. ".revision")) ~= want then
+    -- update() leaves out tier 4, the unsupported ones
+    if want and parsers[lang].tier ~= 4 and read(vim.fs.joinpath(info, lang .. ".revision")) ~= want then
       langs[#langs + 1] = lang
     end
   end

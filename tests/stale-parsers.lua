@@ -102,9 +102,19 @@ package.loaded["nvim-treesitter"].update = function() error("no") end
 installed("vim", "old")
 ok("[9] a build that raises leaves it stale and raises nothing", vim.deep_equal(S.wait(10), { "vim" }), S.stale())
 
+-- what the user pins is what is wanted, and what nvim-treesitter gave up is left alone: named, either would
+-- be said at every start for ever
+vim.api.nvim_create_autocmd("User", { pattern = "TSUpdate", callback = function() parsers.vim.install_info.revision = "old" end })
+ok("[10] a parser the user has pinned to the revision that is there", #S.stale() == 0, S.stale())
+installed("rust", "old")
+parsers.rust.tier = 4
+ok("[11] one that is no longer supported", #S.stale() == 0, S.stale())
+parsers.rust.tier = 1
+ok("[12] the same, supported", vim.deep_equal(S.stale(), { "rust" }), S.stale())
+
 package.loaded["nvim-treesitter.config"] = nil
 package.preload["nvim-treesitter.config"] = function() error("absent") end
-ok("[10] without nvim-treesitter nothing is stale", #S.stale() == 0, S.stale())
+ok("[13] without nvim-treesitter nothing is stale", #S.stale() == 0, S.stale())
 
 vim.fn.delete(dir, "rf")
 io.stdout:write(string.format("\n%d passed, %d failed\n", pass, fail))
